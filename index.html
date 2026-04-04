@@ -4,9 +4,21 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
   <title>Furukawa 支出管理</title>
+
+  <!-- ファビコン（iPhoneホーム画面アイコン兼用） -->
+  <link rel="apple-touch-icon" href="icon.png" />
+  <link rel="icon" type="image/png" href="icon.png" />
+  <!--
+    ★ ファビコン設定方法 ★
+    1. 💴 の絵文字などを使って 180×180px の PNG画像を作る
+       （例：https://favicon.io/emoji-favicons/ で「💴」を検索してダウンロード）
+    2. ダウンロードしたファイルを「icon.png」にリネーム
+    3. index.html と同じフォルダ（GitHubの同じリポジトリ）にアップロード
+    それだけでiPhoneホーム画面に追加したときにアイコンが表示されます。
+  -->
+
   <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
   <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
-  <!-- Firebase SDK (compat版 バージョン固定 10.12.2) -->
   <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
@@ -40,24 +52,6 @@ const ALLOWED_EMAILS = [
   "lwhowerel@gmail.com",
   "sayaka.bmjt@gmail.com"
 ];
-
-// ============================================================
-// 🔧 書き換え箇所 3: Firestoreのセキュリティルールも変更する
-// Firebaseコンソール → Firestore → ルール に以下を貼り付け:
-//
-// rules_version = '2';
-// service cloud.firestore {
-//   match /databases/{database}/documents {
-//     match /kakeibo/{document} {
-//       allow read, write: if request.auth != null
-//         && request.auth.token.email in [
-//           "lwhowerel@gmail.com",
-//           "sayaka.bmjt@gmail.com"
-//         ];
-//     }
-//   }
-// }
-// ============================================================
 
 firebase.initializeApp(firebaseConfig);
 const auth = firebase.auth();
@@ -104,8 +98,10 @@ const IS = {
   color: "#fff", fontSize: 14, boxSizing: "border-box", outline: "none",
   fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif",
 };
+
+// ナビ：「🧾レシート入力」→「🧾入力」に変更
 const NAV = [
-  { key: "add",     label: "🧾レシート入力" },
+  { key: "add",     label: "🧾入力" },
   { key: "tatekae", label: "💸立替" },
   { key: "fixed",   label: "🏠固定費" },
   { key: "list",    label: "📄一覧" },
@@ -114,7 +110,7 @@ const NAV = [
 
 // ── ログイン画面 ──
 function LoginScreen() {
-  const [error, setError] = useState(null);
+  const [error,   setError]   = useState(null);
   const [loading, setLoading] = useState(false);
 
   async function handleLogin() {
@@ -122,8 +118,7 @@ function LoginScreen() {
     try {
       const provider = new firebase.auth.GoogleAuthProvider();
       const result   = await auth.signInWithPopup(provider);
-      const email    = result.user.email;
-      if (!ALLOWED_EMAILS.includes(email)) {
+      if (!ALLOWED_EMAILS.includes(result.user.email)) {
         await auth.signOut();
         setError("このアカウントはアクセスできません。\n登録済みのGmailでログインしてください。");
       }
@@ -154,10 +149,10 @@ function LoginScreen() {
       React.createElement('div', { style: { fontSize: 15, color: "#ccc", marginBottom: 8 } }, "ご夫婦専用の家計簿です"),
       React.createElement('div', { style: { fontSize: 12, color: "#666", marginBottom: 28 } }, "登録済みのGoogleアカウントでログインしてください"),
       React.createElement('button', {
-        onClick: handleLogin,
-        disabled: loading,
+        onClick: handleLogin, disabled: loading,
         style: {
-          width: "100%", padding: "14px", borderRadius: 12, border: "none", cursor: loading ? "default" : "pointer",
+          width: "100%", padding: "14px", borderRadius: 12, border: "none",
+          cursor: loading ? "default" : "pointer",
           background: loading ? "rgba(255,255,255,0.1)" : "linear-gradient(135deg,#7ec8e3,#0d9bda)",
           color: "#fff", fontSize: 15, fontWeight: 700,
           fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif",
@@ -197,13 +192,12 @@ function MainApp({ user, onLogout }) {
   const hRatio = hInc / (hInc + wInc);
   const wRatio = 1 - hRatio;
 
-  // Firestore リアルタイム購読
   useEffect(() => {
     const unsubs = [];
-    unsubs.push(DOC.entries().onSnapshot(snap  => { if (snap.exists)  setEntries(snap.data().list || []); }));
-    unsubs.push(DOC.fixed().onSnapshot(snap    => { if (snap.exists)  setFixedData(snap.data() || {}); }));
-    unsubs.push(DOC.wife().onSnapshot(snap     => { if (snap.exists)  setWifeData(snap.data() || {}); }));
-    unsubs.push(DOC.husband().onSnapshot(snap  => { if (snap.exists)  setHusbandData(snap.data() || {}); }));
+    unsubs.push(DOC.entries().onSnapshot(snap  => { if (snap.exists) setEntries(snap.data().list || []); }));
+    unsubs.push(DOC.fixed().onSnapshot(snap    => { if (snap.exists) setFixedData(snap.data() || {}); }));
+    unsubs.push(DOC.wife().onSnapshot(snap     => { if (snap.exists) setWifeData(snap.data() || {}); }));
+    unsubs.push(DOC.husband().onSnapshot(snap  => { if (snap.exists) setHusbandData(snap.data() || {}); }));
     unsubs.push(DOC.settings().onSnapshot(snap => {
       if (snap.exists) { const s = snap.data(); setSettings(s); setEditSets(s); }
     }));
@@ -273,8 +267,8 @@ function MainApp({ user, onLogout }) {
     const hI = parseInt(editSets.husbandIncome, 10);
     const wI = parseInt(editSets.wifeIncome, 10);
     if (!hI || !wI || hI <= 0 || wI <= 0) { showToast("年収を正しく入力してください"); return; }
-    const next = { ...editSets, husbandIncome: hI, wifeIncome: wI };
-    await fsSet(DOC.settings, next); showToast("保存しました");
+    await fsSet(DOC.settings, { ...editSets, husbandIncome: hI, wifeIncome: wI });
+    showToast("保存しました");
   }
 
   function addRow(who) {
@@ -355,7 +349,7 @@ function MainApp({ user, onLogout }) {
     }
   },
 
-    // ── ヘッダー ──
+    // ── ヘッダー（ログアウトボタンを削除）──
     React.createElement('div', { style: { padding: "18px 18px 0", display: "flex", justifyContent: "space-between", alignItems: "center" } },
       React.createElement('div', null,
         React.createElement('div', { style: { fontSize: 13, color: "#7ec8e3", letterSpacing: 2, fontWeight: 500 } }, "Furukawa"),
@@ -366,7 +360,6 @@ function MainApp({ user, onLogout }) {
         React.createElement('div', { style: { background: "rgba(126,200,227,0.1)", border: "1px solid rgba(126,200,227,0.3)", borderRadius: 10, padding: "5px 8px", fontSize: 11, color: "#7ec8e3" } },
           H_ICON + " " + Math.round(hRatio * 100) + "% ／ " + W_ICON + " " + Math.round(wRatio * 100) + "%"
         ),
-        // 設定ボタン
         React.createElement('button', {
           onClick: () => setView(v => v === "settings" ? "add" : "settings"),
           style: {
@@ -376,18 +369,7 @@ function MainApp({ user, onLogout }) {
             display: "flex", alignItems: "center", justifyContent: "center",
             fontSize: 18, color: "#b0b0b0", padding: 0, flexShrink: 0,
           }
-        }, "⚙"),
-        // ログアウトボタン
-        React.createElement('button', {
-          onClick: onLogout,
-          title: user.email,
-          style: {
-            background: "rgba(255,255,255,0.07)", border: "1px solid rgba(255,255,255,0.15)",
-            borderRadius: 7, width: 30, height: 30, cursor: "pointer",
-            display: "flex", alignItems: "center", justifyContent: "center",
-            fontSize: 15, color: "#b0b0b0", padding: 0, flexShrink: 0,
-          }
-        }, "↩")
+        }, "⚙")
       )
     ),
 
@@ -404,7 +386,7 @@ function MainApp({ user, onLogout }) {
     // ── メイン ──
     React.createElement('div', { style: { flex: 1, padding: 18, overflowY: "auto", overflowX: "hidden" } },
 
-      // 🧾 レシート入力
+      // 🧾 入力（日付と金額を縦並びに修正）
       view === "add" && React.createElement('div', { style: { display: "flex", flexDirection: "column", gap: 14 } },
         React.createElement('div', null,
           React.createElement('span', { style: lbl }, "支払った人"),
@@ -436,15 +418,14 @@ function MainApp({ user, onLogout }) {
             }, c))
           )
         ),
-        React.createElement('div', { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 } },
-          React.createElement('div', null,
-            React.createElement('span', { style: lbl }, "日付"),
-            React.createElement('input', { type: "date", value: date, onChange: e => setDate(e.target.value), style: { ...IS, fontSize: 13 } })
-          ),
-          React.createElement('div', null,
-            React.createElement('span', { style: lbl }, "金額（円）"),
-            React.createElement('input', { type: "number", placeholder: "例: 1500", value: amount, onChange: e => setAmount(e.target.value), style: IS })
-          )
+        // 日付・金額・メモを縦並びに（重なり解消）
+        React.createElement('div', null,
+          React.createElement('span', { style: lbl }, "日付"),
+          React.createElement('input', { type: "date", value: date, onChange: e => setDate(e.target.value), style: IS })
+        ),
+        React.createElement('div', null,
+          React.createElement('span', { style: lbl }, "金額（円）"),
+          React.createElement('input', { type: "number", placeholder: "例: 1500", value: amount, onChange: e => setAmount(e.target.value), style: IS })
         ),
         React.createElement('div', null,
           React.createElement('span', { style: lbl }, "メモ（任意）"),
@@ -583,7 +564,7 @@ function MainApp({ user, onLogout }) {
           )),
           React.createElement('button', { onClick: handleSaveSettings, style: { ...primaryBtn, width: "100%", marginTop: 4 } }, "保存する")
         ),
-        // ログイン中のアカウント表示
+        // ログアウト
         React.createElement('div', { style: { ...card, textAlign: "center" } },
           React.createElement('div', { style: { fontSize: 11, color: "#666", marginBottom: 6 } }, "ログイン中"),
           React.createElement('div', { style: { fontSize: 13, color: "#aaa", marginBottom: 14 } }, user.email),
@@ -607,9 +588,9 @@ function MainApp({ user, onLogout }) {
   );
 }
 
-// ── ルートコンポーネント（認証状態を管理） ──
+// ── ルートコンポーネント ──
 function Root() {
-  const [authState, setAuthState] = useState("loading"); // "loading" | "loggedIn" | "loggedOut"
+  const [authState, setAuthState] = useState("loading");
   const [user,      setUser]      = useState(null);
 
   useEffect(() => {
@@ -624,10 +605,6 @@ function Root() {
     return () => unsub();
   }, []);
 
-  async function handleLogout() {
-    await auth.signOut();
-  }
-
   if (authState === "loading") {
     return React.createElement('div', {
       style: {
@@ -638,11 +615,8 @@ function Root() {
     }, "読み込み中…");
   }
 
-  if (authState === "loggedOut") {
-    return React.createElement(LoginScreen);
-  }
-
-  return React.createElement(MainApp, { user, onLogout: handleLogout });
+  if (authState === "loggedOut") return React.createElement(LoginScreen);
+  return React.createElement(MainApp, { user, onLogout: () => auth.signOut() });
 }
 
 ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(Root));
