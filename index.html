@@ -4,11 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
   <title>Furukawa 支出管理</title>
-
-  <!-- ファビコン（iPhoneホーム画面アイコン兼用） -->
   <link rel="apple-touch-icon" href="icon.png" />
   <link rel="icon" type="image/png" href="icon.png" />
-
   <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
   <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
@@ -25,9 +22,6 @@
 <body>
 <div id="root"></div>
 <script>
-// ============================================================
-// 🔧 書き換え箇所 1: FirebaseConfigを貼り付ける
-// ============================================================
 const firebaseConfig = {
   apiKey:            "AIzaSyCKnc057UJunMd8Ad9X6cy2rRBvPE7AmAU",
   authDomain:        "kakeibo-b1868.firebaseapp.com",
@@ -37,9 +31,6 @@ const firebaseConfig = {
   appId:             "1:755996747335:web:ea27984a41653c56a5f362"
 };
 
-// ============================================================
-// 🔧 書き換え箇所 2: 許可するGmailアドレスを2つ入力する
-// ============================================================
 const ALLOWED_EMAILS = [
   "lwhowerel@gmail.com",
   "sayaka.bmjt@gmail.com"
@@ -65,6 +56,8 @@ const CATEGORIES  = ["食費", "日用品", "外食", "その他"];
 const FIXED_ITEMS = ["住宅ローン", "電気代", "NURO光", "水道代"];
 const DEFAULT_SETTINGS = { husbandName: "夫", wifeName: "妻", husbandIncome: 620, wifeIncome: 502 };
 
+const CAT_ICONS = { "食費": "🛒", "日用品": "🧴", "外食": "🍽", "その他": "📦" };
+
 function getMonthKey(d)   { return d.slice(0, 7); }
 function getMonthLabel(k) { const [y, m] = k.split("-"); return y + "年" + parseInt(m) + "月"; }
 
@@ -83,18 +76,23 @@ function calcSummary(entries, fixedAmounts, wifeOnlyItems, husbandOnlyItems, hus
   return { hVar, wVar, fixedTotal, hTatekae, wTatekae, sharedTotal, hShould, wShould, hActual, wActual, finalDiff };
 }
 
-// ============================================================
-// CSVエクスポート（月次）
-// ============================================================
+// カテゴリ別合計（夫＋妻の合算）
+function calcCategoryTotals(entries) {
+  const totals = {};
+  CATEGORIES.forEach(c => { totals[c] = 0; });
+  entries.forEach(e => {
+    if (totals[e.category] !== undefined) totals[e.category] += e.amount;
+    else totals["その他"] += e.amount;
+  });
+  return totals;
+}
+
+// CSVエクスポート
 function exportCSV(selMonth, monthEntries, fixedAmounts, husbandOnlyItems, wifeOnlyItems, S, settings) {
   const label = getMonthLabel(selMonth);
   const rows  = [];
-
-  // ヘッダー
   rows.push(["# " + label + " 家計簿データ"]);
   rows.push([]);
-
-  // 変動費
   rows.push(["■ 変動費"]);
   rows.push(["日付", "カテゴリ", "メモ", "支払者", "金額（円）"]);
   if (monthEntries.length === 0) {
@@ -105,38 +103,30 @@ function exportCSV(selMonth, monthEntries, fixedAmounts, husbandOnlyItems, wifeO
     });
   }
   rows.push([]);
-
-  // 固定費
+  rows.push(["■ カテゴリ別合計（変動費）"]);
+  rows.push(["カテゴリ", "金額（円）"]);
+  const catTotals = calcCategoryTotals(monthEntries);
+  CATEGORIES.forEach(c => rows.push([c, catTotals[c]]));
+  rows.push([]);
   rows.push(["■ 固定費（夫払い）"]);
   rows.push(["項目", "金額（円）"]);
+  let hasFixed = false;
   FIXED_ITEMS.forEach(k => {
     const v = parseInt(fixedAmounts[k]) || 0;
-    if (v > 0) rows.push([k, v]);
+    if (v > 0) { rows.push([k, v]); hasFixed = true; }
   });
-  if (FIXED_ITEMS.every(k => !(parseInt(fixedAmounts[k]) > 0))) rows.push(["（データなし）"]);
+  if (!hasFixed) rows.push(["（データなし）"]);
   rows.push([]);
-
-  // 夫の立替
   rows.push(["■ " + settings.husbandName + "の立替"]);
   rows.push(["項目", "金額（円）"]);
-  if (!husbandOnlyItems || husbandOnlyItems.length === 0) {
-    rows.push(["（データなし）"]);
-  } else {
-    husbandOnlyItems.forEach(it => rows.push([it.name, parseInt(it.amount) || 0]));
-  }
+  if (!husbandOnlyItems || husbandOnlyItems.length === 0) rows.push(["（データなし）"]);
+  else husbandOnlyItems.forEach(it => rows.push([it.name, parseInt(it.amount) || 0]));
   rows.push([]);
-
-  // 妻の立替
   rows.push(["■ " + settings.wifeName + "の立替"]);
   rows.push(["項目", "金額（円）"]);
-  if (!wifeOnlyItems || wifeOnlyItems.length === 0) {
-    rows.push(["（データなし）"]);
-  } else {
-    wifeOnlyItems.forEach(it => rows.push([it.name, parseInt(it.amount) || 0]));
-  }
+  if (!wifeOnlyItems || wifeOnlyItems.length === 0) rows.push(["（データなし）"]);
+  else wifeOnlyItems.forEach(it => rows.push([it.name, parseInt(it.amount) || 0]));
   rows.push([]);
-
-  // 精算サマリー
   rows.push(["■ 精算サマリー"]);
   rows.push(["項目", "金額（円）"]);
   rows.push(["共有支出合計", Math.round(S.sharedTotal)]);
@@ -147,33 +137,20 @@ function exportCSV(selMonth, monthEntries, fixedAmounts, husbandOnlyItems, wifeO
   rows.push([settings.husbandName + " 立替合計", Math.round(S.hTatekae)]);
   rows.push([settings.wifeName   + " 立替合計", Math.round(S.wTatekae)]);
   rows.push([]);
-
   const diff = Math.round(S.finalDiff);
-  if (diff === 0) {
-    rows.push(["精算結果", "精算なし"]);
-  } else if (diff > 0) {
-    rows.push(["精算結果", settings.wifeName + " → " + settings.husbandName + " に支払う", diff]);
-  } else {
-    rows.push(["精算結果", settings.husbandName + " → " + settings.wifeName + " に支払う", Math.abs(diff)]);
-  }
+  if (diff === 0) rows.push(["精算結果", "精算なし"]);
+  else if (diff > 0) rows.push(["精算結果", settings.wifeName + " → " + settings.husbandName + " に支払う", diff]);
+  else rows.push(["精算結果", settings.husbandName + " → " + settings.wifeName + " に支払う", Math.abs(diff)]);
 
-  // CSV文字列を生成（BOM付きでExcel/スプレッドシートが文字化けしない）
   const bom = "\uFEFF";
   const csv = bom + rows.map(r => r.map(cell => {
     const s = String(cell === undefined || cell === null ? "" : cell);
-    // カンマや改行を含む場合はダブルクォートで囲む
-    return (s.includes(",") || s.includes("\n") || s.includes('"'))
-      ? '"' + s.replace(/"/g, '""') + '"'
-      : s;
+    return (s.includes(",") || s.includes("\n") || s.includes('"')) ? '"' + s.replace(/"/g, '""') + '"' : s;
   }).join(",")).join("\n");
-
-  // ダウンロード
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
   const url  = URL.createObjectURL(blob);
   const a    = document.createElement("a");
-  a.href     = url;
-  a.download = "kakeibo_" + selMonth + ".csv";
-  a.click();
+  a.href = url; a.download = "kakeibo_" + selMonth + ".csv"; a.click();
   URL.revokeObjectURL(url);
 }
 
@@ -183,7 +160,6 @@ const IS = {
   color: "#fff", fontSize: 14, boxSizing: "border-box", outline: "none",
   fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif",
 };
-// 日付入力：ラッパーで幅をiOSでもはみ出させない
 const DATE_WRAPPER = {
   width: "100%", overflow: "hidden", borderRadius: 10,
   border: "1.5px solid rgba(255,255,255,0.12)", background: "rgba(255,255,255,0.06)",
@@ -194,7 +170,6 @@ const DATE_IS = {
   color: "#fff", fontSize: 14, boxSizing: "border-box", outline: "none",
   fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif", display: "block",
 };
-
 const NAV = [
   { key: "add",     label: "🧾入力" },
   { key: "tatekae", label: "💸立替" },
@@ -203,11 +178,9 @@ const NAV = [
   { key: "summary", label: "💴精算" },
 ];
 
-// ── ログイン画面 ──
 function LoginScreen() {
-  const [error,   setError]   = useState(null);
+  const [error, setError]     = useState(null);
   const [loading, setLoading] = useState(false);
-
   async function handleLogin() {
     setLoading(true); setError(null);
     try {
@@ -217,17 +190,12 @@ function LoginScreen() {
         await auth.signOut();
         setError("このアカウントはアクセスできません。\n登録済みのGmailでログインしてください。");
       }
-    } catch(e) {
-      setError("ログインに失敗しました: " + e.message);
-    } finally {
-      setLoading(false);
-    }
+    } catch(e) { setError("ログインに失敗しました: " + e.message); }
+    finally { setLoading(false); }
   }
-
   return React.createElement('div', {
     style: {
-      minHeight: "100vh",
-      background: "linear-gradient(145deg,#1a1a2e 0%,#16213e 50%,#0f3460 100%)",
+      minHeight: "100vh", background: "linear-gradient(145deg,#1a1a2e 0%,#16213e 50%,#0f3460 100%)",
       display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center",
       fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif", padding: 32,
     }
@@ -249,18 +217,14 @@ function LoginScreen() {
           width: "100%", padding: "14px", borderRadius: 12, border: "none",
           cursor: loading ? "default" : "pointer",
           background: loading ? "rgba(255,255,255,0.1)" : "linear-gradient(135deg,#7ec8e3,#0d9bda)",
-          color: "#fff", fontSize: 15, fontWeight: 700,
-          fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif",
+          color: "#fff", fontSize: 15, fontWeight: 700, fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif",
         }
       }, loading ? "ログイン中…" : "Googleでログイン"),
-      error && React.createElement('div', {
-        style: { marginTop: 16, fontSize: 12, color: "#ffb4a2", lineHeight: 1.6, whiteSpace: "pre-line" }
-      }, error)
+      error && React.createElement('div', { style: { marginTop: 16, fontSize: 12, color: "#ffb4a2", lineHeight: 1.6, whiteSpace: "pre-line" } }, error)
     )
   );
 }
 
-// ── メインアプリ ──
 function MainApp({ user, onLogout }) {
   const [entries,     setEntries]     = useState([]);
   const [settings,    setSettings]    = useState(DEFAULT_SETTINGS);
@@ -327,7 +291,8 @@ function MainApp({ user, onLogout }) {
   const fixedAmounts     = fixedData[selMonth]   || {};
   const wifeOnlyItems    = wifeData[selMonth]    || [];
   const husbandOnlyItems = husbandData[selMonth] || [];
-  const S = calcSummary(monthEntries, fixedAmounts, wifeOnlyItems, husbandOnlyItems, hRatio);
+  const S        = calcSummary(monthEntries, fixedAmounts, wifeOnlyItems, husbandOnlyItems, hRatio);
+  const catTotals = calcCategoryTotals(monthEntries);
 
   async function fsSet(docFn, data) {
     setSyncing(true);
@@ -362,10 +327,8 @@ function MainApp({ user, onLogout }) {
     const hI = parseInt(editSets.husbandIncome, 10);
     const wI = parseInt(editSets.wifeIncome, 10);
     if (!hI || !wI || hI <= 0 || wI <= 0) { showToast("年収を正しく入力してください"); return; }
-    await fsSet(DOC.settings, { ...editSets, husbandIncome: hI, wifeIncome: wI });
-    showToast("保存しました");
+    await fsSet(DOC.settings, { ...editSets, husbandIncome: hI, wifeIncome: wI }); showToast("保存しました");
   }
-
   function handleExport() {
     exportCSV(selMonth, monthEntries, fixedAmounts, husbandOnlyItems, wifeOnlyItems, S, settings);
     showToast("CSVをダウンロードしました");
@@ -518,19 +481,16 @@ function MainApp({ user, onLogout }) {
             }, c))
           )
         ),
-        // 日付（幅はみ出し対策：wrapperで封じる）
         React.createElement('div', null,
           React.createElement('span', { style: lbl }, "日付"),
           React.createElement('div', { style: DATE_WRAPPER },
             React.createElement('input', { type: "date", value: date, onChange: e => setDate(e.target.value), style: DATE_IS })
           )
         ),
-        // 金額
         React.createElement('div', null,
           React.createElement('span', { style: lbl }, "金額（円）"),
           React.createElement('input', { type: "number", placeholder: "例: 1500", value: amount, onChange: e => setAmount(e.target.value), style: IS })
         ),
-        // メモ
         React.createElement('div', null,
           React.createElement('span', { style: lbl }, "メモ（任意）"),
           React.createElement('input', { type: "text", placeholder: "例: スーパー", value: note, onChange: e => setNote(e.target.value), style: IS })
@@ -603,9 +563,11 @@ function MainApp({ user, onLogout }) {
           ))
       ),
 
-      // 💴 精算（CSVエクスポートボタン追加）
+      // 💴 精算
       view === "summary" && React.createElement('div', { style: { display: "flex", flexDirection: "column", gap: 14 } },
         React.createElement(MonthSelect),
+
+        // サマリーカード
         React.createElement('div', { style: { display: "flex", flexDirection: "column", gap: 10 } },
           React.createElement(SCard, { label: "固定費合計（夫払い）", val: S.fixedTotal, color: "#b8a9ff" }),
           React.createElement('div', { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 } },
@@ -617,6 +579,8 @@ function MainApp({ user, onLogout }) {
             React.createElement(SCard, { label: settings.wifeName   + "の立替",  val: S.wTatekae, color: "#ffb4a2" })
           )
         ),
+
+        // 計算内訳
         React.createElement('div', { style: { ...card, borderColor: "rgba(126,200,227,0.3)" } },
           React.createElement('div', { style: { marginBottom: 12, fontSize: 13, fontWeight: 700, color: "#7ec8e3" } }, "計算内訳"),
           React.createElement('div', { style: { fontSize: 11, color: "#7ec8e3", marginBottom: 6 } }, "① 共有支出（変動費＋固定費）の按分"),
@@ -631,6 +595,8 @@ function MainApp({ user, onLogout }) {
           S.wTatekae > 0 && React.createElement(SummaryRow, { label: settings.wifeName   + "が立替 → 夫が返す", val: S.wTatekae, color: "#ffb4a2", indent: true }),
           (S.hTatekae === 0 && S.wTatekae === 0) && React.createElement('div', { style: { fontSize: 12, color: "#555", paddingLeft: 10, marginBottom: 6 } }, "立替なし")
         ),
+
+        // 精算結果
         React.createElement('div', {
           style: {
             ...card,
@@ -651,6 +617,28 @@ function MainApp({ user, onLogout }) {
                   React.createElement('div', { style: { fontSize: 28, fontWeight: 700, color: "#7ec8e3" } }, "¥" + fmt(Math.abs(S.finalDiff)))
                 )
         ),
+
+        // ── カテゴリ別合計 ──
+        React.createElement('div', { style: card },
+          React.createElement('div', { style: { fontSize: 13, fontWeight: 700, color: "#7ec8e3", marginBottom: 12 } }, "カテゴリ別合計（変動費）"),
+          CATEGORIES.map(c => {
+            const val  = catTotals[c] || 0;
+            const total = Object.values(catTotals).reduce((a, b) => a + b, 0);
+            const pct  = total > 0 ? Math.round(val / total * 100) : 0;
+            return React.createElement('div', { key: c, style: { marginBottom: 10 } },
+              // ラベル行
+              React.createElement('div', { style: { display: "flex", justifyContent: "space-between", marginBottom: 4, fontSize: 13 } },
+                React.createElement('span', { style: { color: "#ccc" } }, CAT_ICONS[c] + " " + c),
+                React.createElement('span', { style: { color: "#fff", fontWeight: 700 } }, "¥" + fmt(val) + React.createElement('span', { style: { fontSize: 11, color: "#666", marginLeft: 6 } }, pct + "%"))
+              ),
+              // プログレスバー
+              React.createElement('div', { style: { height: 4, borderRadius: 2, background: "rgba(255,255,255,0.08)", overflow: "hidden" } },
+                React.createElement('div', { style: { height: "100%", width: pct + "%", borderRadius: 2, background: "linear-gradient(90deg,#7ec8e3,#0d9bda)", transition: "width 0.3s" } })
+              )
+            );
+          })
+        ),
+
         // CSVエクスポートボタン
         React.createElement('button', {
           onClick: handleExport,
@@ -701,11 +689,9 @@ function MainApp({ user, onLogout }) {
   );
 }
 
-// ── ルートコンポーネント ──
 function Root() {
   const [authState, setAuthState] = useState("loading");
   const [user,      setUser]      = useState(null);
-
   useEffect(() => {
     const unsub = auth.onAuthStateChanged(u => {
       if (u && ALLOWED_EMAILS.includes(u.email)) {
@@ -727,7 +713,6 @@ function Root() {
       }
     }, "読み込み中…");
   }
-
   if (authState === "loggedOut") return React.createElement(LoginScreen);
   return React.createElement(MainApp, { user, onLogout: () => auth.signOut() });
 }
