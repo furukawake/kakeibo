@@ -8,14 +8,6 @@
   <!-- ファビコン（iPhoneホーム画面アイコン兼用） -->
   <link rel="apple-touch-icon" href="icon.png" />
   <link rel="icon" type="image/png" href="icon.png" />
-  <!--
-    ★ ファビコン設定方法 ★
-    1. 💴 の絵文字などを使って 180×180px の PNG画像を作る
-       （例：https://favicon.io/emoji-favicons/ で「💴」を検索してダウンロード）
-    2. ダウンロードしたファイルを「icon.png」にリネーム
-    3. index.html と同じフォルダ（GitHubの同じリポジトリ）にアップロード
-    それだけでiPhoneホーム画面に追加したときにアイコンが表示されます。
-  -->
 
   <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
   <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
@@ -87,9 +79,102 @@ function calcSummary(entries, fixedAmounts, wifeOnlyItems, husbandOnlyItems, hus
   const wShould     = sharedTotal * (1 - husbandRatio);
   const hActual     = hVar + fixedTotal;
   const wActual     = wVar;
-  const sharedDiff  = hActual - hShould;
-  const finalDiff   = sharedDiff + hTatekae - wTatekae;
+  const finalDiff   = (hActual - hShould) + hTatekae - wTatekae;
   return { hVar, wVar, fixedTotal, hTatekae, wTatekae, sharedTotal, hShould, wShould, hActual, wActual, finalDiff };
+}
+
+// ============================================================
+// CSVエクスポート（月次）
+// ============================================================
+function exportCSV(selMonth, monthEntries, fixedAmounts, husbandOnlyItems, wifeOnlyItems, S, settings) {
+  const label = getMonthLabel(selMonth);
+  const rows  = [];
+
+  // ヘッダー
+  rows.push(["# " + label + " 家計簿データ"]);
+  rows.push([]);
+
+  // 変動費
+  rows.push(["■ 変動費"]);
+  rows.push(["日付", "カテゴリ", "メモ", "支払者", "金額（円）"]);
+  if (monthEntries.length === 0) {
+    rows.push(["（データなし）"]);
+  } else {
+    monthEntries.slice().reverse().forEach(e => {
+      rows.push([e.date, e.category, e.note || "", e.payer === "husband" ? settings.husbandName : settings.wifeName, e.amount]);
+    });
+  }
+  rows.push([]);
+
+  // 固定費
+  rows.push(["■ 固定費（夫払い）"]);
+  rows.push(["項目", "金額（円）"]);
+  FIXED_ITEMS.forEach(k => {
+    const v = parseInt(fixedAmounts[k]) || 0;
+    if (v > 0) rows.push([k, v]);
+  });
+  if (FIXED_ITEMS.every(k => !(parseInt(fixedAmounts[k]) > 0))) rows.push(["（データなし）"]);
+  rows.push([]);
+
+  // 夫の立替
+  rows.push(["■ " + settings.husbandName + "の立替"]);
+  rows.push(["項目", "金額（円）"]);
+  if (!husbandOnlyItems || husbandOnlyItems.length === 0) {
+    rows.push(["（データなし）"]);
+  } else {
+    husbandOnlyItems.forEach(it => rows.push([it.name, parseInt(it.amount) || 0]));
+  }
+  rows.push([]);
+
+  // 妻の立替
+  rows.push(["■ " + settings.wifeName + "の立替"]);
+  rows.push(["項目", "金額（円）"]);
+  if (!wifeOnlyItems || wifeOnlyItems.length === 0) {
+    rows.push(["（データなし）"]);
+  } else {
+    wifeOnlyItems.forEach(it => rows.push([it.name, parseInt(it.amount) || 0]));
+  }
+  rows.push([]);
+
+  // 精算サマリー
+  rows.push(["■ 精算サマリー"]);
+  rows.push(["項目", "金額（円）"]);
+  rows.push(["共有支出合計", Math.round(S.sharedTotal)]);
+  rows.push([settings.husbandName + " 負担すべき額", Math.round(S.hShould)]);
+  rows.push([settings.wifeName   + " 負担すべき額", Math.round(S.wShould)]);
+  rows.push([settings.husbandName + " 実際の支払い", Math.round(S.hActual)]);
+  rows.push([settings.wifeName   + " 実際の支払い", Math.round(S.wActual)]);
+  rows.push([settings.husbandName + " 立替合計", Math.round(S.hTatekae)]);
+  rows.push([settings.wifeName   + " 立替合計", Math.round(S.wTatekae)]);
+  rows.push([]);
+
+  const diff = Math.round(S.finalDiff);
+  if (diff === 0) {
+    rows.push(["精算結果", "精算なし"]);
+  } else if (diff > 0) {
+    rows.push(["精算結果", settings.wifeName + " → " + settings.husbandName + " に支払う", diff]);
+  } else {
+    rows.push(["精算結果", settings.husbandName + " → " + settings.wifeName + " に支払う", Math.abs(diff)]);
+  }
+
+  // CSV文字列を生成（BOM付きでExcel/スプレッドシートが文字化けしない）
+  const bom = "\uFEFF";
+  const csv = bom + rows.map(r => r.map(cell => {
+    const s = String(cell === undefined || cell === null ? "" : cell);
+    // カンマや改行を含む場合はダブルクォートで囲む
+    return (s.includes(",") || s.includes("\n") || s.includes('"'))
+      ? '"' + s.replace(/"/g, '""') + '"'
+      : s;
+  }).join(",")).join("\n");
+
+  // ダウンロード
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+  const url  = URL.createObjectURL(blob);
+  const a    = document.createElement("a");
+  a.href     = url;
+  a.download = "kakeibo_" + selMonth + ".csv";
+  a.click();
+  URL.revokeObjectURL(url);
 }
 
 const IS = {
@@ -98,8 +183,18 @@ const IS = {
   color: "#fff", fontSize: 14, boxSizing: "border-box", outline: "none",
   fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif",
 };
+// 日付入力：ラッパーで幅をiOSでもはみ出させない
+const DATE_WRAPPER = {
+  width: "100%", overflow: "hidden", borderRadius: 10,
+  border: "1.5px solid rgba(255,255,255,0.12)", background: "rgba(255,255,255,0.06)",
+  boxSizing: "border-box",
+};
+const DATE_IS = {
+  width: "100%", padding: "10px 14px", border: "none", background: "transparent",
+  color: "#fff", fontSize: 14, boxSizing: "border-box", outline: "none",
+  fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif", display: "block",
+};
 
-// ナビ：「🧾レシート入力」→「🧾入力」に変更
 const NAV = [
   { key: "add",     label: "🧾入力" },
   { key: "tatekae", label: "💸立替" },
@@ -271,6 +366,11 @@ function MainApp({ user, onLogout }) {
     showToast("保存しました");
   }
 
+  function handleExport() {
+    exportCSV(selMonth, monthEntries, fixedAmounts, husbandOnlyItems, wifeOnlyItems, S, settings);
+    showToast("CSVをダウンロードしました");
+  }
+
   function addRow(who) {
     const row = { id: Date.now(), name: "", amount: "" };
     who === "wife" ? setWifeRows(p => [...p, row]) : setHusbandRows(p => [...p, row]);
@@ -349,7 +449,7 @@ function MainApp({ user, onLogout }) {
     }
   },
 
-    // ── ヘッダー（ログアウトボタンを削除）──
+    // ── ヘッダー ──
     React.createElement('div', { style: { padding: "18px 18px 0", display: "flex", justifyContent: "space-between", alignItems: "center" } },
       React.createElement('div', null,
         React.createElement('div', { style: { fontSize: 13, color: "#7ec8e3", letterSpacing: 2, fontWeight: 500 } }, "Furukawa"),
@@ -386,7 +486,7 @@ function MainApp({ user, onLogout }) {
     // ── メイン ──
     React.createElement('div', { style: { flex: 1, padding: 18, overflowY: "auto", overflowX: "hidden" } },
 
-      // 🧾 入力（日付と金額を縦並びに修正）
+      // 🧾 入力
       view === "add" && React.createElement('div', { style: { display: "flex", flexDirection: "column", gap: 14 } },
         React.createElement('div', null,
           React.createElement('span', { style: lbl }, "支払った人"),
@@ -418,15 +518,19 @@ function MainApp({ user, onLogout }) {
             }, c))
           )
         ),
-        // 日付・金額・メモを縦並びに（重なり解消）
+        // 日付（幅はみ出し対策：wrapperで封じる）
         React.createElement('div', null,
           React.createElement('span', { style: lbl }, "日付"),
-          React.createElement('input', { type: "date", value: date, onChange: e => setDate(e.target.value), style: IS })
+          React.createElement('div', { style: DATE_WRAPPER },
+            React.createElement('input', { type: "date", value: date, onChange: e => setDate(e.target.value), style: DATE_IS })
+          )
         ),
+        // 金額
         React.createElement('div', null,
           React.createElement('span', { style: lbl }, "金額（円）"),
           React.createElement('input', { type: "number", placeholder: "例: 1500", value: amount, onChange: e => setAmount(e.target.value), style: IS })
         ),
+        // メモ
         React.createElement('div', null,
           React.createElement('span', { style: lbl }, "メモ（任意）"),
           React.createElement('input', { type: "text", placeholder: "例: スーパー", value: note, onChange: e => setNote(e.target.value), style: IS })
@@ -499,7 +603,7 @@ function MainApp({ user, onLogout }) {
           ))
       ),
 
-      // 💴 精算
+      // 💴 精算（CSVエクスポートボタン追加）
       view === "summary" && React.createElement('div', { style: { display: "flex", flexDirection: "column", gap: 14 } },
         React.createElement(MonthSelect),
         React.createElement('div', { style: { display: "flex", flexDirection: "column", gap: 10 } },
@@ -546,7 +650,17 @@ function MainApp({ user, onLogout }) {
                   React.createElement('div', { style: { fontSize: 13, color: "#7ec8e3", marginBottom: 4 } }, H_ICON + " " + settings.husbandName + " → " + W_ICON + " " + settings.wifeName + " に支払う"),
                   React.createElement('div', { style: { fontSize: 28, fontWeight: 700, color: "#7ec8e3" } }, "¥" + fmt(Math.abs(S.finalDiff)))
                 )
-        )
+        ),
+        // CSVエクスポートボタン
+        React.createElement('button', {
+          onClick: handleExport,
+          style: {
+            ...primaryBtn, width: "100%", padding: "13px",
+            background: "rgba(255,255,255,0.07)",
+            border: "1px solid rgba(255,255,255,0.2)",
+            color: "#ccc", fontSize: 13,
+          }
+        }, "📥 " + getMonthLabel(selMonth) + "のデータをCSV書き出し")
       ),
 
       // ⚙ 設定
@@ -564,7 +678,6 @@ function MainApp({ user, onLogout }) {
           )),
           React.createElement('button', { onClick: handleSaveSettings, style: { ...primaryBtn, width: "100%", marginTop: 4 } }, "保存する")
         ),
-        // ログアウト
         React.createElement('div', { style: { ...card, textAlign: "center" } },
           React.createElement('div', { style: { fontSize: 11, color: "#666", marginBottom: 6 } }, "ログイン中"),
           React.createElement('div', { style: { fontSize: 13, color: "#aaa", marginBottom: 14 } }, user.email),
