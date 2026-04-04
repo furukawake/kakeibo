@@ -3,11 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
-  <title>支出管理</title>
+  <title>Furukawa 支出管理</title>
   <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
   <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
-  <!-- Firebase SDK -->
+  <!-- Firebase SDK (compat版 バージョン固定 10.12.2) -->
   <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -21,7 +22,7 @@
 <div id="root"></div>
 <script>
 // ============================================================
-// 🔥 ここにFirebaseの設定を貼り付けてください
+// 🔧 書き換え箇所 1: FirebaseConfigを貼り付ける
 // ============================================================
 const firebaseConfig = {
   apiKey:            "AIzaSyCKnc057UJunMd8Ad9X6cy2rRBvPE7AmAU",
@@ -31,12 +32,37 @@ const firebaseConfig = {
   messagingSenderId: "755996747335",
   appId:             "1:755996747335:web:ea27984a41653c56a5f362"
 };
+
+// ============================================================
+// 🔧 書き換え箇所 2: 許可するGmailアドレスを2つ入力する
+// ============================================================
+const ALLOWED_EMAILS = [
+  "lwhowerel@gmail.com",
+  "sayaka.bmjt@gmail.com"
+];
+
+// ============================================================
+// 🔧 書き換え箇所 3: Firestoreのセキュリティルールも変更する
+// Firebaseコンソール → Firestore → ルール に以下を貼り付け:
+//
+// rules_version = '2';
+// service cloud.firestore {
+//   match /databases/{database}/documents {
+//     match /kakeibo/{document} {
+//       allow read, write: if request.auth != null
+//         && request.auth.token.email in [
+//           "lwhowerel@gmail.com",
+//           "sayaka.bmjt@gmail.com"
+//         ];
+//     }
+//   }
+// }
 // ============================================================
 
 firebase.initializeApp(firebaseConfig);
-const db = firebase.firestore();
+const auth = firebase.auth();
+const db   = firebase.firestore();
 
-// Firestoreのドキュメントパス定数
 const DOC = {
   entries:  () => db.collection("kakeibo").doc("entries"),
   fixed:    () => db.collection("kakeibo").doc("fixed"),
@@ -45,7 +71,7 @@ const DOC = {
   settings: () => db.collection("kakeibo").doc("settings"),
 };
 
-const { useState, useEffect, useRef } = React;
+const { useState, useEffect } = React;
 
 const H_ICON = "👨🏻";
 const W_ICON = "👩🏻";
@@ -53,21 +79,23 @@ const CATEGORIES  = ["食費", "日用品", "外食", "その他"];
 const FIXED_ITEMS = ["住宅ローン", "電気代", "NURO光", "水道代"];
 const DEFAULT_SETTINGS = { husbandName: "夫", wifeName: "妻", husbandIncome: 620, wifeIncome: 502 };
 
-function getMonthKey(d)  { return d.slice(0, 7); }
-function getMonthLabel(k){ const [y, m] = k.split("-"); return y + "年" + parseInt(m) + "月"; }
+function getMonthKey(d)   { return d.slice(0, 7); }
+function getMonthLabel(k) { const [y, m] = k.split("-"); return y + "年" + parseInt(m) + "月"; }
 
 function calcSummary(entries, fixedAmounts, wifeOnlyItems, husbandOnlyItems, husbandRatio) {
   let hVar = 0, wVar = 0;
   entries.forEach(e => { e.payer === "husband" ? (hVar += e.amount) : (wVar += e.amount); });
-  const fixedTotal       = FIXED_ITEMS.reduce((s, k) => s + (parseInt(fixedAmounts[k]) || 0), 0);
-  const wifeOnlyTotal    = (wifeOnlyItems    || []).reduce((s, it) => s + (parseInt(it.amount) || 0), 0);
-  const husbandOnlyTotal = (husbandOnlyItems || []).reduce((s, it) => s + (parseInt(it.amount) || 0), 0);
-  const sharedTotal = hVar + fixedTotal + wVar;
+  const fixedTotal = FIXED_ITEMS.reduce((s, k) => s + (parseInt(fixedAmounts[k]) || 0), 0);
+  const hTatekae   = (husbandOnlyItems || []).reduce((s, it) => s + (parseInt(it.amount) || 0), 0);
+  const wTatekae   = (wifeOnlyItems    || []).reduce((s, it) => s + (parseInt(it.amount) || 0), 0);
+  const sharedTotal = hVar + wVar + fixedTotal;
   const hShould     = sharedTotal * husbandRatio;
   const wShould     = sharedTotal * (1 - husbandRatio);
-  const sharedDiff  = (hVar + fixedTotal) - hShould;
-  const finalDiff   = sharedDiff + wifeOnlyTotal - husbandOnlyTotal;
-  return { hVar, wVar, fixedTotal, wifeOnlyTotal, husbandOnlyTotal, sharedTotal, hShould, wShould, finalDiff };
+  const hActual     = hVar + fixedTotal;
+  const wActual     = wVar;
+  const sharedDiff  = hActual - hShould;
+  const finalDiff   = sharedDiff + hTatekae - wTatekae;
+  return { hVar, wVar, fixedTotal, hTatekae, wTatekae, sharedTotal, hShould, wShould, hActual, wActual, finalDiff };
 }
 
 const IS = {
@@ -78,13 +106,72 @@ const IS = {
 };
 const NAV = [
   { key: "add",     label: "🧾レシート入力" },
-  { key: "tatekae", label: "💸 立替" },
-  { key: "fixed",   label: "🏠 固定費" },
+  { key: "tatekae", label: "💸立替" },
+  { key: "fixed",   label: "🏠固定費" },
   { key: "list",    label: "📄一覧" },
-  { key: "summary", label: "💴 精算" },
+  { key: "summary", label: "💴精算" },
 ];
 
-function App() {
+// ── ログイン画面 ──
+function LoginScreen() {
+  const [error, setError] = useState(null);
+  const [loading, setLoading] = useState(false);
+
+  async function handleLogin() {
+    setLoading(true); setError(null);
+    try {
+      const provider = new firebase.auth.GoogleAuthProvider();
+      const result   = await auth.signInWithPopup(provider);
+      const email    = result.user.email;
+      if (!ALLOWED_EMAILS.includes(email)) {
+        await auth.signOut();
+        setError("このアカウントはアクセスできません。\n登録済みのGmailでログインしてください。");
+      }
+    } catch(e) {
+      setError("ログインに失敗しました: " + e.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return React.createElement('div', {
+    style: {
+      minHeight: "100vh",
+      background: "linear-gradient(145deg,#1a1a2e 0%,#16213e 50%,#0f3460 100%)",
+      display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center",
+      fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif", padding: 32,
+    }
+  },
+    React.createElement('div', { style: { marginBottom: 8, fontSize: 13, color: "#7ec8e3", letterSpacing: 3 } }, "Furukawa"),
+    React.createElement('div', { style: { marginBottom: 40, fontSize: 24, fontWeight: 700, color: "#fff" } }, "支出管理"),
+    React.createElement('div', {
+      style: {
+        background: "rgba(255,255,255,0.05)", borderRadius: 18, padding: "36px 28px",
+        border: "1px solid rgba(255,255,255,0.08)", width: "100%", maxWidth: 340, textAlign: "center",
+      }
+    },
+      React.createElement('div', { style: { fontSize: 44, marginBottom: 16 } }, "🔐"),
+      React.createElement('div', { style: { fontSize: 15, color: "#ccc", marginBottom: 8 } }, "ご夫婦専用の家計簿です"),
+      React.createElement('div', { style: { fontSize: 12, color: "#666", marginBottom: 28 } }, "登録済みのGoogleアカウントでログインしてください"),
+      React.createElement('button', {
+        onClick: handleLogin,
+        disabled: loading,
+        style: {
+          width: "100%", padding: "14px", borderRadius: 12, border: "none", cursor: loading ? "default" : "pointer",
+          background: loading ? "rgba(255,255,255,0.1)" : "linear-gradient(135deg,#7ec8e3,#0d9bda)",
+          color: "#fff", fontSize: 15, fontWeight: 700,
+          fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif",
+        }
+      }, loading ? "ログイン中…" : "Googleでログイン"),
+      error && React.createElement('div', {
+        style: { marginTop: 16, fontSize: 12, color: "#ffb4a2", lineHeight: 1.6, whiteSpace: "pre-line" }
+      }, error)
+    )
+  );
+}
+
+// ── メインアプリ ──
+function MainApp({ user, onLogout }) {
   const [entries,     setEntries]     = useState([]);
   const [settings,    setSettings]    = useState(DEFAULT_SETTINGS);
   const [editSets,    setEditSets]    = useState(DEFAULT_SETTINGS);
@@ -110,36 +197,22 @@ function App() {
   const hRatio = hInc / (hInc + wInc);
   const wRatio = 1 - hRatio;
 
-  // ── Firestore リアルタイム購読 ──
+  // Firestore リアルタイム購読
   useEffect(() => {
     const unsubs = [];
-
-    unsubs.push(DOC.entries().onSnapshot(snap => {
-      if (snap.exists) setEntries(snap.data().list || []);
-    }));
-    unsubs.push(DOC.fixed().onSnapshot(snap => {
-      if (snap.exists) setFixedData(snap.data() || {});
-    }));
-    unsubs.push(DOC.wife().onSnapshot(snap => {
-      if (snap.exists) setWifeData(snap.data() || {});
-    }));
-    unsubs.push(DOC.husband().onSnapshot(snap => {
-      if (snap.exists) setHusbandData(snap.data() || {});
-    }));
+    unsubs.push(DOC.entries().onSnapshot(snap  => { if (snap.exists)  setEntries(snap.data().list || []); }));
+    unsubs.push(DOC.fixed().onSnapshot(snap    => { if (snap.exists)  setFixedData(snap.data() || {}); }));
+    unsubs.push(DOC.wife().onSnapshot(snap     => { if (snap.exists)  setWifeData(snap.data() || {}); }));
+    unsubs.push(DOC.husband().onSnapshot(snap  => { if (snap.exists)  setHusbandData(snap.data() || {}); }));
     unsubs.push(DOC.settings().onSnapshot(snap => {
-      if (snap.exists) {
-        const s = snap.data();
-        setSettings(s);
-        setEditSets(s);
-      }
+      if (snap.exists) { const s = snap.data(); setSettings(s); setEditSets(s); }
     }));
-
     return () => unsubs.forEach(u => u());
   }, []);
 
   useEffect(() => {
     if (view !== "fixed") return;
-    const ex   = fixedData[selMonth] || {};
+    const ex = fixedData[selMonth] || {};
     const init = {};
     FIXED_ITEMS.forEach(k => { init[k] = ex[k] || ""; });
     setFixedInputs(init);
@@ -155,9 +228,9 @@ function App() {
 
   const allMonths = [...new Set([
     ...entries.map(e => getMonthKey(e.date)),
-    ...Object.keys(fixedData).filter(k => k.match(/^\d{4}-\d{2}$/)),
-    ...Object.keys(wifeData).filter(k => k.match(/^\d{4}-\d{2}$/)),
-    ...Object.keys(husbandData).filter(k => k.match(/^\d{4}-\d{2}$/)),
+    ...Object.keys(fixedData).filter(k => /^\d{4}-\d{2}$/.test(k)),
+    ...Object.keys(wifeData).filter(k => /^\d{4}-\d{2}$/.test(k)),
+    ...Object.keys(husbandData).filter(k => /^\d{4}-\d{2}$/.test(k)),
     selMonth,
   ])].sort().reverse();
 
@@ -165,14 +238,13 @@ function App() {
   const fixedAmounts     = fixedData[selMonth]   || {};
   const wifeOnlyItems    = wifeData[selMonth]    || [];
   const husbandOnlyItems = husbandData[selMonth] || [];
-  const summary = calcSummary(monthEntries, fixedAmounts, wifeOnlyItems, husbandOnlyItems, hRatio);
+  const S = calcSummary(monthEntries, fixedAmounts, wifeOnlyItems, husbandOnlyItems, hRatio);
 
-  // ── 書き込みヘルパー ──
   async function fsSet(docFn, data) {
     setSyncing(true);
     try { await docFn().set(data, { merge: true }); }
     catch(e) { showToast("⚠ 保存失敗: " + e.message); }
-    finally { setSyncing(false); }
+    finally  { setSyncing(false); }
   }
 
   async function handleAdd() {
@@ -182,37 +254,27 @@ function App() {
     await fsSet(DOC.entries, { list: next });
     setAmount(""); setNote(""); showToast("追加しました！");
   }
-
   async function handleDelete(id) {
     const next = entries.filter(e => e.id !== id);
-    await fsSet(DOC.entries, { list: next });
-    showToast("削除しました");
+    await fsSet(DOC.entries, { list: next }); showToast("削除しました");
   }
-
   async function handleSaveFixed() {
-    await fsSet(DOC.fixed, { [selMonth]: { ...fixedInputs } });
-    showToast("固定費を保存しました");
+    await fsSet(DOC.fixed, { [selMonth]: { ...fixedInputs } }); showToast("固定費を保存しました");
   }
-
   async function handleSaveWife() {
     const valid = wifeRows.filter(r => r.name.trim() || parseInt(r.amount) > 0);
-    await fsSet(DOC.wife, { [selMonth]: valid });
-    showToast("保存しました");
+    await fsSet(DOC.wife, { [selMonth]: valid }); showToast("保存しました");
   }
-
   async function handleSaveHusband() {
     const valid = husbandRows.filter(r => r.name.trim() || parseInt(r.amount) > 0);
-    await fsSet(DOC.husband, { [selMonth]: valid });
-    showToast("保存しました");
+    await fsSet(DOC.husband, { [selMonth]: valid }); showToast("保存しました");
   }
-
   async function handleSaveSettings() {
     const hI = parseInt(editSets.husbandIncome, 10);
-    const wI = parseInt(editSets.wifeIncome,    10);
+    const wI = parseInt(editSets.wifeIncome, 10);
     if (!hI || !wI || hI <= 0 || wI <= 0) { showToast("年収を正しく入力してください"); return; }
     const next = { ...editSets, husbandIncome: hI, wifeIncome: wI };
-    await fsSet(DOC.settings, next);
-    showToast("保存しました");
+    await fsSet(DOC.settings, next); showToast("保存しました");
   }
 
   function addRow(who) {
@@ -228,11 +290,12 @@ function App() {
       : setHusbandRows(p => p.map(r => r.id === id ? { ...r, [f]: v } : r));
   }
 
-  const card       = { background: "rgba(255,255,255,0.05)", borderRadius: 14, padding: 16, border: "1px solid rgba(255,255,255,0.08)" };
-  const navBtn     = (active) => ({
-    padding: "9px 0", borderRadius: 10, border: "none", cursor: "pointer",
+  const card = { background: "rgba(255,255,255,0.05)", borderRadius: 14, padding: 16, border: "1px solid rgba(255,255,255,0.08)" };
+  const navBtn = (active) => ({
+    padding: "9px 2px", borderRadius: 10, border: "none", cursor: "pointer",
     background: active ? "linear-gradient(135deg,#7ec8e3,#0d9bda)" : "rgba(255,255,255,0.06)",
-    color: active ? "#fff" : "#aaa", fontWeight: active ? 700 : 400, fontSize: 10.5, width: "100%",
+    color: active ? "#fff" : "#aaa", fontWeight: active ? 700 : 400,
+    fontSize: 10, width: "100%", whiteSpace: "nowrap", overflow: "hidden",
     fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif",
   });
   const primaryBtn = {
@@ -240,8 +303,8 @@ function App() {
     background: "linear-gradient(135deg,#7ec8e3,#0d9bda)", color: "#fff", fontWeight: 700, fontSize: 13,
     fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif",
   };
-  const lbl  = { fontSize: 11, color: "#7ec8e3", marginBottom: 6, letterSpacing: 2, display: "block" };
-  const fmt  = n => Math.round(n).toLocaleString();
+  const lbl = { fontSize: 11, color: "#7ec8e3", marginBottom: 6, letterSpacing: 2, display: "block" };
+  const fmt = n => Math.round(n).toLocaleString();
 
   const rows    = tatekaeWho === "wife" ? wifeRows : husbandRows;
   const accent  = tatekaeWho === "husband" ? "#7ec8e3" : "#ffb4a2";
@@ -254,7 +317,6 @@ function App() {
       allMonths.map(m => React.createElement('option', { key: m, value: m }, getMonthLabel(m)))
     );
   }
-
   function PayerTag({ p }) {
     const isH = p === "husband";
     return React.createElement('span', {
@@ -264,9 +326,22 @@ function App() {
         borderRadius: 20, padding: "2px 10px 2px 6px",
         fontSize: 12, fontWeight: 700, color: isH ? "#7ec8e3" : "#ffb4a2", whiteSpace: "nowrap",
       }
-    },
-      React.createElement('span', { style: { fontSize: 14 } }, isH ? H_ICON : W_ICON),
+    }, React.createElement('span', { style: { fontSize: 14 } }, isH ? H_ICON : W_ICON),
       isH ? settings.husbandName : settings.wifeName
+    );
+  }
+  function SummaryRow({ label, val, color, indent }) {
+    return React.createElement('div', {
+      style: { display: "flex", justifyContent: "space-between", marginBottom: 6, fontSize: indent ? 12 : 13, paddingLeft: indent ? 10 : 0 }
+    },
+      React.createElement('span', { style: { color: indent ? "#888" : "#aaa" } }, label),
+      React.createElement('span', { style: { color: color || "#fff", fontWeight: 700 } }, "¥" + fmt(Math.abs(val)))
+    );
+  }
+  function SCard({ label, val, color }) {
+    return React.createElement('div', { style: { ...card, textAlign: "center" } },
+      React.createElement('div', { style: { fontSize: 11, color, marginBottom: 6 } }, label),
+      React.createElement('div', { style: { fontSize: 18, fontWeight: 700, color: "#fff" } }, "¥" + fmt(val))
     );
   }
 
@@ -276,48 +351,58 @@ function App() {
       background: "linear-gradient(145deg,#1a1a2e 0%,#16213e 50%,#0f3460 100%)",
       fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif",
       color: "#e0e0e0", display: "flex", flexDirection: "column",
-      maxWidth: 480, margin: "0 auto",
+      maxWidth: 480, margin: "0 auto", overflowX: "hidden",
     }
   },
 
     // ── ヘッダー ──
     React.createElement('div', { style: { padding: "18px 18px 0", display: "flex", justifyContent: "space-between", alignItems: "center" } },
       React.createElement('div', null,
-        React.createElement('div', { style: { fontSize: 13, color: "#7ec8e3", letterSpacing: 2, fontWeight: 500 } }, "慶＆沙也加"),
+        React.createElement('div', { style: { fontSize: 13, color: "#7ec8e3", letterSpacing: 2, fontWeight: 500 } }, "Furukawa"),
         React.createElement('div', { style: { fontSize: 20, fontWeight: 700, color: "#fff" } }, "支出管理")
       ),
-      React.createElement('div', { style: { display: "flex", alignItems: "center", gap: 10 } },
-        // 同期インジケーター
-        syncing && React.createElement('div', { style: { fontSize: 11, color: "#7ec8e3", animation: "none" } }, "同期中…"),
-        React.createElement('div', {
-          style: { background: "rgba(126,200,227,0.1)", border: "1px solid rgba(126,200,227,0.3)", borderRadius: 10, padding: "5px 10px", fontSize: 12, color: "#7ec8e3" }
-        }, H_ICON + " " + Math.round(hRatio * 100) + "% ／ " + W_ICON + " " + Math.round(wRatio * 100) + "%"),
+      React.createElement('div', { style: { display: "flex", alignItems: "center", gap: 8 } },
+        syncing && React.createElement('div', { style: { fontSize: 11, color: "#7ec8e3" } }, "同期中…"),
+        React.createElement('div', { style: { background: "rgba(126,200,227,0.1)", border: "1px solid rgba(126,200,227,0.3)", borderRadius: 10, padding: "5px 8px", fontSize: 11, color: "#7ec8e3" } },
+          H_ICON + " " + Math.round(hRatio * 100) + "% ／ " + W_ICON + " " + Math.round(wRatio * 100) + "%"
+        ),
+        // 設定ボタン
         React.createElement('button', {
           onClick: () => setView(v => v === "settings" ? "add" : "settings"),
           style: {
             background: view === "settings" ? "rgba(180,180,180,0.18)" : "rgba(255,255,255,0.07)",
             border: view === "settings" ? "1px solid #aaa" : "1px solid rgba(255,255,255,0.15)",
-            borderRadius: 8, width: 36, height: 36, cursor: "pointer",
+            borderRadius: 7, width: 30, height: 30, cursor: "pointer",
             display: "flex", alignItems: "center", justifyContent: "center",
-            fontSize: 22, lineHeight: 1, color: "#b0b0b0", padding: 0, flexShrink: 0,
+            fontSize: 18, color: "#b0b0b0", padding: 0, flexShrink: 0,
           }
-        }, "⚙")
+        }, "⚙"),
+        // ログアウトボタン
+        React.createElement('button', {
+          onClick: onLogout,
+          title: user.email,
+          style: {
+            background: "rgba(255,255,255,0.07)", border: "1px solid rgba(255,255,255,0.15)",
+            borderRadius: 7, width: 30, height: 30, cursor: "pointer",
+            display: "flex", alignItems: "center", justifyContent: "center",
+            fontSize: 15, color: "#b0b0b0", padding: 0, flexShrink: 0,
+          }
+        }, "↩")
       )
     ),
 
     // ── ナビ ──
     React.createElement('div', { style: { padding: "10px 18px 0" } },
-      React.createElement('div', { style: { display: "flex", gap: 6 } },
+      React.createElement('div', { style: { display: "flex", gap: 5 } },
         NAV.map(t => React.createElement('button', {
-          key: t.key,
-          onClick: () => setView(t.key),
+          key: t.key, onClick: () => setView(t.key),
           style: navBtn(view === t.key && view !== "settings"),
         }, t.label))
       )
     ),
 
     // ── メイン ──
-    React.createElement('div', { style: { flex: 1, padding: 18, overflowY: "auto" } },
+    React.createElement('div', { style: { flex: 1, padding: 18, overflowY: "auto", overflowX: "hidden" } },
 
       // 🧾 レシート入力
       view === "add" && React.createElement('div', { style: { display: "flex", flexDirection: "column", gap: 14 } },
@@ -351,22 +436,21 @@ function App() {
             }, c))
           )
         ),
-        React.createElement('div', null,
-          React.createElement('span', { style: lbl }, "日付"),
-          React.createElement('input', { type: "date", value: date, onChange: e => setDate(e.target.value), style: IS })
-        ),
-        React.createElement('div', null,
-          React.createElement('span', { style: lbl }, "金額（円）"),
-          React.createElement('input', { type: "number", placeholder: "例: 1500", value: amount, onChange: e => setAmount(e.target.value), style: IS })
+        React.createElement('div', { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 } },
+          React.createElement('div', null,
+            React.createElement('span', { style: lbl }, "日付"),
+            React.createElement('input', { type: "date", value: date, onChange: e => setDate(e.target.value), style: { ...IS, fontSize: 13 } })
+          ),
+          React.createElement('div', null,
+            React.createElement('span', { style: lbl }, "金額（円）"),
+            React.createElement('input', { type: "number", placeholder: "例: 1500", value: amount, onChange: e => setAmount(e.target.value), style: IS })
+          )
         ),
         React.createElement('div', null,
           React.createElement('span', { style: lbl }, "メモ（任意）"),
           React.createElement('input', { type: "text", placeholder: "例: スーパー", value: note, onChange: e => setNote(e.target.value), style: IS })
         ),
-        React.createElement('button', {
-          onClick: handleAdd,
-          style: { ...primaryBtn, padding: "14px", fontSize: 15, borderRadius: 12, width: "100%" }
-        }, "追加する")
+        React.createElement('button', { onClick: handleAdd, style: { ...primaryBtn, padding: "14px", fontSize: 15, borderRadius: 12, width: "100%" } }, "追加する")
       ),
 
       // 💸 立替
@@ -437,47 +521,50 @@ function App() {
       // 💴 精算
       view === "summary" && React.createElement('div', { style: { display: "flex", flexDirection: "column", gap: 14 } },
         React.createElement(MonthSelect),
-        React.createElement('div', { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 } },
-          [
-            { label: settings.husbandName + "（変動）",   val: summary.hVar,            color: "#7ec8e3" },
-            { label: settings.wifeName   + "（変動）",   val: summary.wVar,            color: "#ffb4a2" },
-            { label: "固定費合計",                        val: summary.fixedTotal,      color: "#b8a9ff" },
-            { label: settings.husbandName + "立替",       val: summary.husbandOnlyTotal,color: "#7ec8e3" },
-            { label: settings.wifeName   + "立替",        val: summary.wifeOnlyTotal,   color: "#ffb4a2" },
-          ].map(it => React.createElement('div', { key: it.label, style: { ...card, textAlign: "center" } },
-            React.createElement('div', { style: { fontSize: 11, color: it.color, marginBottom: 6 } }, it.label),
-            React.createElement('div', { style: { fontSize: 18, fontWeight: 700, color: "#fff" } }, "¥" + fmt(it.val))
-          ))
+        React.createElement('div', { style: { display: "flex", flexDirection: "column", gap: 10 } },
+          React.createElement(SCard, { label: "固定費合計（夫払い）", val: S.fixedTotal, color: "#b8a9ff" }),
+          React.createElement('div', { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 } },
+            React.createElement(SCard, { label: settings.husbandName + "の支払い", val: S.hVar,      color: "#7ec8e3" }),
+            React.createElement(SCard, { label: settings.wifeName   + "の支払い", val: S.wVar,      color: "#ffb4a2" })
+          ),
+          React.createElement('div', { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 } },
+            React.createElement(SCard, { label: settings.husbandName + "の立替",  val: S.hTatekae, color: "#7ec8e3" }),
+            React.createElement(SCard, { label: settings.wifeName   + "の立替",  val: S.wTatekae, color: "#ffb4a2" })
+          )
         ),
         React.createElement('div', { style: { ...card, borderColor: "rgba(126,200,227,0.3)" } },
-          React.createElement('div', { style: { marginBottom: 10, fontSize: 13, fontWeight: 700, color: "#7ec8e3" } }, "負担割合"),
-          [
-            { label: settings.husbandName + " 負担すべき額", val: summary.hShould },
-            { label: settings.wifeName   + " 負担すべき額", val: summary.wShould },
-          ].map(it => React.createElement('div', { key: it.label, style: { display: "flex", justifyContent: "space-between", marginBottom: 6, fontSize: 13 } },
-            React.createElement('span', { style: { color: "#aaa" } }, it.label),
-            React.createElement('span', { style: { color: "#fff", fontWeight: 700 } }, "¥" + fmt(it.val))
-          ))
+          React.createElement('div', { style: { marginBottom: 12, fontSize: 13, fontWeight: 700, color: "#7ec8e3" } }, "計算内訳"),
+          React.createElement('div', { style: { fontSize: 11, color: "#7ec8e3", marginBottom: 6 } }, "① 共有支出（変動費＋固定費）の按分"),
+          React.createElement(SummaryRow, { label: "共有支出合計", val: S.sharedTotal }),
+          React.createElement(SummaryRow, { label: settings.husbandName + " 負担すべき額 (" + Math.round(hRatio*100) + "%)", val: S.hShould, indent: true }),
+          React.createElement(SummaryRow, { label: settings.wifeName   + " 負担すべき額 (" + Math.round(wRatio*100) + "%)", val: S.wShould, indent: true }),
+          React.createElement(SummaryRow, { label: settings.husbandName + " 実際の支払い", val: S.hActual, color: "#7ec8e3", indent: true }),
+          React.createElement(SummaryRow, { label: settings.wifeName   + " 実際の支払い", val: S.wActual, color: "#ffb4a2", indent: true }),
+          React.createElement('div', { style: { borderTop: "1px solid rgba(255,255,255,0.08)", marginTop: 8, paddingTop: 8, marginBottom: 8 } }),
+          React.createElement('div', { style: { fontSize: 11, color: "#7ec8e3", marginBottom: 6 } }, "② 立替（全額そのまま精算）"),
+          S.hTatekae > 0 && React.createElement(SummaryRow, { label: settings.husbandName + "が立替 → 妻が返す", val: S.hTatekae, color: "#7ec8e3", indent: true }),
+          S.wTatekae > 0 && React.createElement(SummaryRow, { label: settings.wifeName   + "が立替 → 夫が返す", val: S.wTatekae, color: "#ffb4a2", indent: true }),
+          (S.hTatekae === 0 && S.wTatekae === 0) && React.createElement('div', { style: { fontSize: 12, color: "#555", paddingLeft: 10, marginBottom: 6 } }, "立替なし")
         ),
         React.createElement('div', {
           style: {
             ...card,
-            borderColor: summary.finalDiff > 0 ? "rgba(255,180,162,0.4)" : summary.finalDiff < 0 ? "rgba(126,200,227,0.4)" : "rgba(255,255,255,0.2)",
-            background:  summary.finalDiff > 0 ? "rgba(255,180,162,0.07)" : summary.finalDiff < 0 ? "rgba(126,200,227,0.07)" : "rgba(255,255,255,0.03)",
+            borderColor: S.finalDiff > 0 ? "rgba(255,180,162,0.5)" : S.finalDiff < 0 ? "rgba(126,200,227,0.5)" : "rgba(255,255,255,0.2)",
+            background:  S.finalDiff > 0 ? "rgba(255,180,162,0.08)" : S.finalDiff < 0 ? "rgba(126,200,227,0.08)" : "rgba(255,255,255,0.03)",
           }
         },
-          React.createElement('div', { style: { fontSize: 12, color: "#aaa", marginBottom: 8 } }, "精算結果"),
-          summary.finalDiff === 0
+          React.createElement('div', { style: { fontSize: 12, color: "#aaa", marginBottom: 10 } }, "精算結果"),
+          S.finalDiff === 0
             ? React.createElement('div', { style: { fontSize: 15, fontWeight: 700, color: "#aaa" } }, "精算なし（ぴったり！）")
-            : summary.finalDiff > 0
-              ? React.createElement('div', { style: { fontSize: 14, fontWeight: 700, color: "#ffb4a2" } },
-                H_ICON + " " + settings.husbandName + " → " + W_ICON + " " + settings.wifeName + " に",
-                React.createElement('span', { style: { fontSize: 24, display: "block", marginTop: 4 } }, "¥" + fmt(summary.finalDiff) + " 支払う")
-              )
-              : React.createElement('div', { style: { fontSize: 14, fontWeight: 700, color: "#7ec8e3" } },
-                W_ICON + " " + settings.wifeName + " → " + H_ICON + " " + settings.husbandName + " に",
-                React.createElement('span', { style: { fontSize: 24, display: "block", marginTop: 4 } }, "¥" + fmt(Math.abs(summary.finalDiff)) + " 支払う")
-              )
+            : S.finalDiff > 0
+              ? React.createElement('div', null,
+                  React.createElement('div', { style: { fontSize: 13, color: "#ffb4a2", marginBottom: 4 } }, W_ICON + " " + settings.wifeName + " → " + H_ICON + " " + settings.husbandName + " に支払う"),
+                  React.createElement('div', { style: { fontSize: 28, fontWeight: 700, color: "#ffb4a2" } }, "¥" + fmt(S.finalDiff))
+                )
+              : React.createElement('div', null,
+                  React.createElement('div', { style: { fontSize: 13, color: "#7ec8e3", marginBottom: 4 } }, H_ICON + " " + settings.husbandName + " → " + W_ICON + " " + settings.wifeName + " に支払う"),
+                  React.createElement('div', { style: { fontSize: 28, fontWeight: 700, color: "#7ec8e3" } }, "¥" + fmt(Math.abs(S.finalDiff)))
+                )
         )
       ),
 
@@ -495,6 +582,15 @@ function App() {
             React.createElement('input', { type: f.type, value: editSets[f.key] || "", onChange: e => setEditSets(p => ({ ...p, [f.key]: e.target.value })), style: IS })
           )),
           React.createElement('button', { onClick: handleSaveSettings, style: { ...primaryBtn, width: "100%", marginTop: 4 } }, "保存する")
+        ),
+        // ログイン中のアカウント表示
+        React.createElement('div', { style: { ...card, textAlign: "center" } },
+          React.createElement('div', { style: { fontSize: 11, color: "#666", marginBottom: 6 } }, "ログイン中"),
+          React.createElement('div', { style: { fontSize: 13, color: "#aaa", marginBottom: 14 } }, user.email),
+          React.createElement('button', {
+            onClick: onLogout,
+            style: { ...primaryBtn, background: "rgba(255,100,100,0.2)", color: "#ff9999", border: "1px solid rgba(255,100,100,0.3)" }
+          }, "ログアウト")
         )
       )
     ),
@@ -511,7 +607,45 @@ function App() {
   );
 }
 
-ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+// ── ルートコンポーネント（認証状態を管理） ──
+function Root() {
+  const [authState, setAuthState] = useState("loading"); // "loading" | "loggedIn" | "loggedOut"
+  const [user,      setUser]      = useState(null);
+
+  useEffect(() => {
+    const unsub = auth.onAuthStateChanged(u => {
+      if (u && ALLOWED_EMAILS.includes(u.email)) {
+        setUser(u); setAuthState("loggedIn");
+      } else {
+        if (u) auth.signOut();
+        setUser(null); setAuthState("loggedOut");
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  async function handleLogout() {
+    await auth.signOut();
+  }
+
+  if (authState === "loading") {
+    return React.createElement('div', {
+      style: {
+        minHeight: "100vh", background: "#1a1a2e",
+        display: "flex", alignItems: "center", justifyContent: "center",
+        color: "#7ec8e3", fontSize: 14, fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif",
+      }
+    }, "読み込み中…");
+  }
+
+  if (authState === "loggedOut") {
+    return React.createElement(LoginScreen);
+  }
+
+  return React.createElement(MainApp, { user, onLogout: handleLogout });
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(Root));
 </script>
 </body>
 </html>
