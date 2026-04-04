@@ -30,7 +30,6 @@ const firebaseConfig = {
   messagingSenderId: "755996747335",
   appId:             "1:755996747335:web:ea27984a41653c56a5f362"
 };
-
 const ALLOWED_EMAILS = [
   "lwhowerel@gmail.com",
   "sayaka.bmjt@gmail.com"
@@ -55,7 +54,6 @@ const W_ICON = "👩🏻";
 const CATEGORIES  = ["食費", "日用品", "外食", "その他"];
 const FIXED_ITEMS = ["住宅ローン", "電気代", "NURO光", "水道代"];
 const DEFAULT_SETTINGS = { husbandName: "夫", wifeName: "妻", husbandIncome: 620, wifeIncome: 502 };
-
 const CAT_ICONS = { "食費": "🛒", "日用品": "🧴", "外食": "🍽", "その他": "📦" };
 
 function getMonthKey(d)   { return d.slice(0, 7); }
@@ -76,7 +74,6 @@ function calcSummary(entries, fixedAmounts, wifeOnlyItems, husbandOnlyItems, hus
   return { hVar, wVar, fixedTotal, hTatekae, wTatekae, sharedTotal, hShould, wShould, hActual, wActual, finalDiff };
 }
 
-// カテゴリ別合計（夫＋妻の合算）
 function calcCategoryTotals(entries) {
   const totals = {};
   CATEGORIES.forEach(c => { totals[c] = 0; });
@@ -87,7 +84,6 @@ function calcCategoryTotals(entries) {
   return totals;
 }
 
-// CSVエクスポート
 function exportCSV(selMonth, monthEntries, fixedAmounts, husbandOnlyItems, wifeOnlyItems, S, settings) {
   const label = getMonthLabel(selMonth);
   const rows  = [];
@@ -178,6 +174,46 @@ const NAV = [
   { key: "summary", label: "💴精算" },
 ];
 
+// ── 削除確認ダイアログ ──
+function ConfirmDialog({ message, onConfirm, onCancel }) {
+  return React.createElement('div', {
+    style: {
+      position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)",
+      display: "flex", alignItems: "center", justifyContent: "center",
+      zIndex: 10000, padding: 24,
+    }
+  },
+    React.createElement('div', {
+      style: {
+        background: "#1e2a45", borderRadius: 16, padding: "24px 20px",
+        border: "1px solid rgba(255,255,255,0.12)", width: "100%", maxWidth: 320, textAlign: "center",
+      }
+    },
+      React.createElement('div', { style: { fontSize: 32, marginBottom: 12 } }, "🗑"),
+      React.createElement('div', { style: { fontSize: 15, color: "#fff", fontWeight: 700, marginBottom: 8 } }, "削除の確認"),
+      React.createElement('div', { style: { fontSize: 13, color: "#aaa", marginBottom: 24, lineHeight: 1.6 } }, message),
+      React.createElement('div', { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 } },
+        React.createElement('button', {
+          onClick: onCancel,
+          style: {
+            padding: "12px", borderRadius: 10, border: "1px solid rgba(255,255,255,0.15)",
+            background: "rgba(255,255,255,0.07)", color: "#aaa", fontSize: 14, cursor: "pointer",
+            fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif",
+          }
+        }, "キャンセル"),
+        React.createElement('button', {
+          onClick: onConfirm,
+          style: {
+            padding: "12px", borderRadius: 10, border: "none",
+            background: "rgba(255,80,80,0.7)", color: "#fff", fontSize: 14, fontWeight: 700, cursor: "pointer",
+            fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif",
+          }
+        }, "削除する")
+      )
+    )
+  );
+}
+
 function LoginScreen() {
   const [error, setError]     = useState(null);
   const [loading, setLoading] = useState(false);
@@ -245,6 +281,8 @@ function MainApp({ user, onLogout }) {
   const [husbandData, setHusbandData] = useState({});
   const [husbandRows, setHusbandRows] = useState([]);
   const [tatekaeWho,  setTatekaeWho]  = useState("husband");
+  // 削除確認ダイアログ用
+  const [confirmTarget, setConfirmTarget] = useState(null); // { id, label }
 
   const hInc   = settings.husbandIncome || 620;
   const wInc   = settings.wifeIncome    || 502;
@@ -291,8 +329,9 @@ function MainApp({ user, onLogout }) {
   const fixedAmounts     = fixedData[selMonth]   || {};
   const wifeOnlyItems    = wifeData[selMonth]    || [];
   const husbandOnlyItems = husbandData[selMonth] || [];
-  const S        = calcSummary(monthEntries, fixedAmounts, wifeOnlyItems, husbandOnlyItems, hRatio);
-  const catTotals = calcCategoryTotals(monthEntries);
+  const S          = calcSummary(monthEntries, fixedAmounts, wifeOnlyItems, husbandOnlyItems, hRatio);
+  const catTotals  = calcCategoryTotals(monthEntries);
+  const catGrandTotal = CATEGORIES.reduce((s, c) => s + (catTotals[c] || 0), 0);
 
   async function fsSet(docFn, data) {
     setSyncing(true);
@@ -308,10 +347,19 @@ function MainApp({ user, onLogout }) {
     await fsSet(DOC.entries, { list: next });
     setAmount(""); setNote(""); showToast("追加しました！");
   }
-  async function handleDelete(id) {
+
+  // 削除ボタン押下 → ダイアログ表示
+  function requestDelete(e) {
+    setConfirmTarget({ id: e.id, label: e.date + "　" + e.category + "　¥" + e.amount.toLocaleString() });
+  }
+  // 削除確認 → 実行
+  async function handleDeleteConfirmed() {
+    const id   = confirmTarget.id;
+    setConfirmTarget(null);
     const next = entries.filter(e => e.id !== id);
     await fsSet(DOC.entries, { list: next }); showToast("削除しました");
   }
+
   async function handleSaveFixed() {
     await fsSet(DOC.fixed, { [selMonth]: { ...fixedInputs } }); showToast("固定費を保存しました");
   }
@@ -411,6 +459,13 @@ function MainApp({ user, onLogout }) {
       maxWidth: 480, margin: "0 auto", overflowX: "hidden",
     }
   },
+
+    // 削除確認ダイアログ
+    confirmTarget && React.createElement(ConfirmDialog, {
+      message: "この記録を削除しますか？\n" + confirmTarget.label,
+      onConfirm: handleDeleteConfirmed,
+      onCancel: () => setConfirmTarget(null),
+    }),
 
     // ── ヘッダー ──
     React.createElement('div', { style: { padding: "18px 18px 0", display: "flex", justifyContent: "space-between", alignItems: "center" } },
@@ -543,7 +598,7 @@ function MainApp({ user, onLogout }) {
         )
       ),
 
-      // 📄 一覧
+      // 📄 一覧（削除ボタン → 確認ダイアログ経由）
       view === "list" && React.createElement('div', { style: { display: "flex", flexDirection: "column", gap: 12 } },
         React.createElement(MonthSelect),
         monthEntries.length === 0
@@ -558,7 +613,10 @@ function MainApp({ user, onLogout }) {
             ),
             React.createElement('div', { style: { display: "flex", alignItems: "center", gap: 8 } },
               React.createElement('div', { style: { fontSize: 16, fontWeight: 700, color: "#fff" } }, "¥" + e.amount.toLocaleString()),
-              React.createElement('button', { onClick: () => handleDelete(e.id), style: { background: "rgba(255,100,100,0.15)", border: "none", color: "#ff9999", borderRadius: 8, padding: "6px 9px", cursor: "pointer", fontSize: 12 } }, "削除")
+              React.createElement('button', {
+                onClick: () => requestDelete(e),
+                style: { background: "rgba(255,100,100,0.15)", border: "none", color: "#ff9999", borderRadius: 8, padding: "6px 9px", cursor: "pointer", fontSize: 12 }
+              }, "削除")
             )
           ))
       ),
@@ -566,8 +624,6 @@ function MainApp({ user, onLogout }) {
       // 💴 精算
       view === "summary" && React.createElement('div', { style: { display: "flex", flexDirection: "column", gap: 14 } },
         React.createElement(MonthSelect),
-
-        // サマリーカード
         React.createElement('div', { style: { display: "flex", flexDirection: "column", gap: 10 } },
           React.createElement(SCard, { label: "固定費合計（夫払い）", val: S.fixedTotal, color: "#b8a9ff" }),
           React.createElement('div', { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 } },
@@ -579,8 +635,6 @@ function MainApp({ user, onLogout }) {
             React.createElement(SCard, { label: settings.wifeName   + "の立替",  val: S.wTatekae, color: "#ffb4a2" })
           )
         ),
-
-        // 計算内訳
         React.createElement('div', { style: { ...card, borderColor: "rgba(126,200,227,0.3)" } },
           React.createElement('div', { style: { marginBottom: 12, fontSize: 13, fontWeight: 700, color: "#7ec8e3" } }, "計算内訳"),
           React.createElement('div', { style: { fontSize: 11, color: "#7ec8e3", marginBottom: 6 } }, "① 共有支出（変動費＋固定費）の按分"),
@@ -595,8 +649,6 @@ function MainApp({ user, onLogout }) {
           S.wTatekae > 0 && React.createElement(SummaryRow, { label: settings.wifeName   + "が立替 → 夫が返す", val: S.wTatekae, color: "#ffb4a2", indent: true }),
           (S.hTatekae === 0 && S.wTatekae === 0) && React.createElement('div', { style: { fontSize: 12, color: "#555", paddingLeft: 10, marginBottom: 6 } }, "立替なし")
         ),
-
-        // 精算結果
         React.createElement('div', {
           style: {
             ...card,
@@ -618,20 +670,21 @@ function MainApp({ user, onLogout }) {
                 )
         ),
 
-        // ── カテゴリ別合計 ──
+        // ── カテゴリ別合計（[object Object]バグ修正版）──
         React.createElement('div', { style: card },
           React.createElement('div', { style: { fontSize: 13, fontWeight: 700, color: "#7ec8e3", marginBottom: 12 } }, "カテゴリ別合計（変動費）"),
           CATEGORIES.map(c => {
-            const val  = catTotals[c] || 0;
-            const total = Object.values(catTotals).reduce((a, b) => a + b, 0);
-            const pct  = total > 0 ? Math.round(val / total * 100) : 0;
+            const val = catTotals[c] || 0;
+            const pct = catGrandTotal > 0 ? Math.round(val / catGrandTotal * 100) : 0;
+            // ラベル文字列・金額・パーセントをすべて文字列として独立したspan要素に分ける
             return React.createElement('div', { key: c, style: { marginBottom: 10 } },
-              // ラベル行
-              React.createElement('div', { style: { display: "flex", justifyContent: "space-between", marginBottom: 4, fontSize: 13 } },
-                React.createElement('span', { style: { color: "#ccc" } }, CAT_ICONS[c] + " " + c),
-                React.createElement('span', { style: { color: "#fff", fontWeight: 700 } }, "¥" + fmt(val) + React.createElement('span', { style: { fontSize: 11, color: "#666", marginLeft: 6 } }, pct + "%"))
+              React.createElement('div', { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 } },
+                React.createElement('span', { style: { fontSize: 13, color: "#ccc" } }, CAT_ICONS[c] + " " + c),
+                React.createElement('div', { style: { display: "flex", alignItems: "center", gap: 8 } },
+                  React.createElement('span', { style: { fontSize: 13, color: "#fff", fontWeight: 700 } }, "¥" + fmt(val)),
+                  React.createElement('span', { style: { fontSize: 11, color: "#666", minWidth: 32, textAlign: "right" } }, pct + "%")
+                )
               ),
-              // プログレスバー
               React.createElement('div', { style: { height: 4, borderRadius: 2, background: "rgba(255,255,255,0.08)", overflow: "hidden" } },
                 React.createElement('div', { style: { height: "100%", width: pct + "%", borderRadius: 2, background: "linear-gradient(90deg,#7ec8e3,#0d9bda)", transition: "width 0.3s" } })
               )
@@ -644,8 +697,7 @@ function MainApp({ user, onLogout }) {
           onClick: handleExport,
           style: {
             ...primaryBtn, width: "100%", padding: "13px",
-            background: "rgba(255,255,255,0.07)",
-            border: "1px solid rgba(255,255,255,0.2)",
+            background: "rgba(255,255,255,0.07)", border: "1px solid rgba(255,255,255,0.2)",
             color: "#ccc", fontSize: 13,
           }
         }, "📥 " + getMonthLabel(selMonth) + "のデータをCSV書き出し")
@@ -703,7 +755,6 @@ function Root() {
     });
     return () => unsub();
   }, []);
-
   if (authState === "loading") {
     return React.createElement('div', {
       style: {
