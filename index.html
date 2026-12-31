@@ -6,8 +6,8 @@
   <title>Furukawa 支出管理</title>
   <link rel="apple-touch-icon" href="icon.png" />
   <link rel="icon" type="image/png" href="icon.png" />
-  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
-  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
@@ -64,7 +64,6 @@ const { useState, useEffect, useRef } = React;
 const H_ICON = "👨🏻";
 const W_ICON = "👩🏻";
 const CATEGORIES  = ["食費", "日用品", "外食", "その他"];
-const FIXED_ITEMS = ["住宅ローン", "電気代", "NURO光", "水道代"];
 const DEFAULT_SETTINGS = { husbandName: "夫", wifeName: "妻", husbandIncome: 620, wifeIncome: 502 };
 const CAT_ICONS = { "食費": "🛒", "日用品": "🧴", "外食": "🍽", "その他": "📦" };
 
@@ -75,7 +74,8 @@ function getMonthKey(d)   { return d.slice(0, 7); }
 function getMonthLabel(k) { const [y, m] = k.split("-"); return y + "年" + parseInt(m) + "月"; }
 
 // 日本時間の今日（YYYY-MM-DD）。端末の時刻設定に左右されない
-function todayJST()      { return new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10); }
+function toJSTDate(ms)   { return new Date(ms + 9 * 60 * 60 * 1000).toISOString().slice(0, 10); }
+function todayJST()      { return toJSTDate(Date.now()); }
 function isDate(d)       { return /^\d{4}-\d{2}-\d{2}$/.test(d || ""); }
 function isMonth(k)      { return /^\d{4}-\d{2}$/.test(k || ""); }
 function addMonths(k, n) {
@@ -99,6 +99,59 @@ function incomeFor(settings, month) {
 function ratioFor(settings, month) {
   const { husbandIncome: h, wifeIncome: w } = incomeFor(settings, month);
   return h / (h + w);
+}
+
+// ============================================================
+// 固定費の項目：settings.fixedItems = { 項目ID: { name, order, hidden } }
+//   金額は fixed[月][項目ID] に入る。最初からある4項目は、名前がそのまま項目IDになっている。
+//   項目を削除しても記録は消さず hidden にするだけ。金額が入っている月には表示し、精算にも含める。
+// ============================================================
+const DEFAULT_FIXED_ITEMS = {};
+["住宅ローン", "電気代", "NURO光", "水道代"].forEach((name, order) => { DEFAULT_FIXED_ITEMS[name] = { name, order, hidden: false }; });
+
+function fixedItemMap(settings) { return settings.fixedItems || DEFAULT_FIXED_ITEMS; }
+function visibleFixedItems(settings) {
+  const map = fixedItemMap(settings);
+  return Object.keys(map).filter(id => !map[id].hidden)
+    .sort((a, b) => map[a].order - map[b].order || (a < b ? -1 : 1))
+    .map(id => ({ id, name: map[id].name }));
+}
+// ある月に表示する項目 ＝ 今の項目 ＋ 削除済みだがその月に金額が入っている項目
+function fixedItemsForMonth(settings, amounts) {
+  const map = fixedItemMap(settings), items = visibleFixedItems(settings);
+  Object.keys(amounts).forEach(id => {
+    if (toNum(amounts[id]) > 0 && !items.some(it => it.id === id)) items.push({ id, name: map[id] ? map[id].name : id, removed: true });
+  });
+  return items;
+}
+
+// ============================================================
+// 立替・固定費の入力欄：未保存かどうかの判定と、相手の保存内容の取り込み
+//   mine = いまの入力欄 / base = 読み込んだ時点の保存内容 / theirs = 最新の保存内容
+// ============================================================
+const toNum    = v => parseInt(v) || 0;
+const isFilled = r => !!((r.name || "").trim() || toNum(r.amount) > 0);
+const sameRow  = (a, b) => (a.name || "") === (b.name || "") && String(a.amount) === String(b.amount);
+const sameRows = (a, b) => a.length === b.length && a.every((r, i) => r.id === b[i].id && sameRow(r, b[i]));
+
+function mergeFixed(mine, base, theirs) {
+  const out = {};
+  Object.keys(theirs).forEach(k => { out[k] = toNum(mine[k]) === toNum(base[k]) ? theirs[k] : mine[k]; });
+  return out;
+}
+function mergeRows(mine, base, theirs) {
+  const find = (list, id) => list.find(r => r.id === id);
+  const out  = [];
+  theirs.forEach(t => {
+    const b = find(base, t.id), m = find(mine, t.id);
+    if (b && !m) return;                          // 自分が消した行
+    out.push(m && !(b && sameRow(m, b)) ? m : t); // 自分が直した行は自分の内容を残す
+  });
+  mine.forEach(m => {                             // 自分が足した行・相手が消したが自分は直していた行
+    const b = find(base, m.id);
+    if (!find(theirs, m.id) && !(b && sameRow(m, b))) out.push(m);
+  });
+  return out;
 }
 
 // ============================================================
@@ -185,7 +238,7 @@ async function runMigration(onProgress) {
 function calcSummary(entries, fixedAmounts, wifeOnlyItems, husbandOnlyItems, husbandRatio) {
   let hVar = 0, wVar = 0;
   entries.forEach(e => { e.payer === "husband" ? (hVar += e.amount) : (wVar += e.amount); });
-  const fixedTotal = FIXED_ITEMS.reduce((s, k) => s + (parseInt(fixedAmounts[k]) || 0), 0);
+  const fixedTotal = Object.keys(fixedAmounts).reduce((s, k) => s + toNum(fixedAmounts[k]), 0);
   const hTatekae   = (husbandOnlyItems || []).reduce((s, it) => s + (parseInt(it.amount) || 0), 0);
   const wTatekae   = (wifeOnlyItems    || []).reduce((s, it) => s + (parseInt(it.amount) || 0), 0);
   const sharedTotal = hVar + wVar + fixedTotal;
@@ -222,7 +275,7 @@ function exportCSV(selMonth, monthEntries, fixedAmounts, husbandOnlyItems, wifeO
   rows.push([]);
   rows.push(["■ 固定費（夫払い）"]); rows.push(["項目", "金額（円）"]);
   let hasFixed = false;
-  FIXED_ITEMS.forEach(k => { const v = parseInt(fixedAmounts[k]) || 0; if (v > 0) { rows.push([k, v]); hasFixed = true; } });
+  fixedItemsForMonth(settings, fixedAmounts).forEach(it => { const v = toNum(fixedAmounts[it.id]); if (v > 0) { rows.push([it.name, v]); hasFixed = true; } });
   if (!hasFixed) rows.push(["（データなし）"]);
   rows.push([]);
   rows.push(["■ " + settings.husbandName + "の立替"]); rows.push(["項目", "金額（円）"]);
@@ -252,34 +305,71 @@ function exportCSV(selMonth, monthEntries, fixedAmounts, husbandOnlyItems, wifeO
     rows.push(["■ 売電収入（参考）"]);
     rows.push(["金額（円）", solarAmount]);
   }
-  downloadCSV(rows, "kakeibo_" + selMonth + ".csv");
+  return saveCSV(rows, "kakeibo_" + selMonth + ".csv");
 }
 
-function downloadCSV(rows, filename) {
+// 戻り値："done"＝書き出した / "canceled"＝共有画面を閉じた / "retry"＝もう一度タップが必要
+async function saveCSV(rows, filename) {
   const bom = "\uFEFF";
   const csv = bom + rows.map(r => r.map(cell => { const s = String(cell == null ? "" : cell); return (s.includes(",") || s.includes("\n") || s.includes('"')) ? '"' + s.replace(/"/g, '""') + '"' : s; }).join(",")).join("\n");
-  const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-  const url = URL.createObjectURL(blob);
+  const type = "text/csv;charset=utf-8;";
+  // iPhoneのホーム画面から開いた場合、ダウンロードすると元の画面に戻れなくなることがあるため、共有画面から保存する
+  if (navigator.standalone === true && navigator.canShare) {
+    const file = new File([csv], filename, { type });
+    if (navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file] }); return "done"; }
+      catch (e) {
+        if (e.name === "AbortError") return "canceled";
+        if (e.name === "NotAllowedError") return "retry"; // 準備に時間がかかり、タップの有効時間が切れた
+      }
+    }
+  }
+  const url = URL.createObjectURL(new Blob([csv], { type }));
   const a = document.createElement("a"); a.href = url; a.download = filename; a.click();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
+  return "done";
 }
 
-// 移行前の全データを1つのCSVにまとめる
-async function exportBackup() {
+// 全期間のデータを1つの表にまとめる
+async function collectBackup() {
   const read = async name => { const x = await DOC[name]().get(FROM_SERVER); return x.exists ? x.data() : {}; };
-  const [entries, fixed, wife, husband, solar, settings] = await Promise.all(["entries", "fixed", "wife", "husband", "solar", "settings"].map(read));
+  const [meta, fixed, wife, husband, solar, settings] = await Promise.all(["meta", "fixed", "wife", "husband", "solar", "settings"].map(read));
   const st     = { ...DEFAULT_SETTINGS, ...settings };
   const months = o => Object.keys(o).filter(isMonth).sort();
   const rows   = [["種別", "月", "日付", "カテゴリ・項目", "メモ", "支払者", "金額（円）", "ID"]];
-  (entries.list || []).slice().reverse().forEach(e => rows.push(["明細", getMonthKey(e.date || ""), e.date, e.category, e.note, e.payer === "husband" ? st.husbandName : st.wifeName, e.amount, e.id]));
-  months(fixed).forEach(m => Object.keys(fixed[m] || {}).forEach(k => { if (fixed[m][k] !== "") rows.push(["固定費", m, "", k, "", st.husbandName, fixed[m][k], ""]); }));
+
+  let entries; // 古い順
+  if (meta.migratedAt) {
+    const all = await COL().where("kind", "==", "entry").get(FROM_SERVER);
+    entries = all.docs.map(d => ({ ...d.data(), id: d.id.replace(/^entry_/, "") })).sort((a, b) => a.createdAt - b.createdAt);
+  } else {
+    entries = ((await read("entries")).list || []).slice().reverse();
+  }
+  entries.forEach(e => rows.push(["明細", getMonthKey(e.date || ""), e.date, e.category, e.note, e.payer === "husband" ? st.husbandName : st.wifeName, e.amount, e.id]));
+  const items = fixedItemMap(st);
+  months(fixed).forEach(m => Object.keys(fixed[m] || {}).forEach(id => { if (fixed[m][id] !== "") rows.push(["固定費", m, "", items[id] ? items[id].name : id, "", st.husbandName, fixed[m][id], id]); }));
   months(husband).forEach(m => (husband[m] || []).forEach(r => rows.push(["立替", m, "", r.name, "", st.husbandName, r.amount, r.id])));
   months(wife).forEach(m => (wife[m] || []).forEach(r => rows.push(["立替", m, "", r.name, "", st.wifeName, r.amount, r.id])));
   months(solar).forEach(m => rows.push(["売電収入", m, "", "", "", "", solar[m], ""]));
-  rows.push(["年収（万円）", "", "", st.husbandName, "", "", st.husbandIncome, ""]);
-  rows.push(["年収（万円）", "", "", st.wifeName, "", "", st.wifeIncome, ""]);
-  downloadCSV(rows, "kakeibo_backup_" + todayJST() + ".csv");
+  Object.keys(items).sort((a, b) => items[a].order - items[b].order).forEach(id => rows.push(["固定費の項目", "", "", items[id].name, items[id].hidden ? "削除済み" : "", "", "", id]));
+  const hist = st.incomeByMonth || {};
+  ["", ...Object.keys(hist).filter(isMonth).sort()].forEach(from => { // 月＝適用開始月（空欄は当初から）
+    const inc = from ? hist[from] : incomeFor(st, "0000-00");
+    rows.push(["年収（万円）", from, "", "", "", st.husbandName, inc.husbandIncome, ""]);
+    rows.push(["年収（万円）", from, "", "", "", st.wifeName, inc.wifeIncome, ""]);
+  });
+  return rows;
 }
+
+let preparedBackup = null; // 「もう一度押してください」のとき、読み直さずにすぐ保存画面を出すための控え
+async function exportBackup() {
+  const fresh  = preparedBackup && Date.now() - preparedBackup.at < 2 * 60 * 1000;
+  const rows   = fresh ? preparedBackup.rows : await collectBackup();
+  const status = await saveCSV(rows, "kakeibo_backup_" + todayJST() + ".csv");
+  preparedBackup = status === "retry" ? { rows, at: Date.now() } : null;
+  return status;
+}
+const BACKUP_MESSAGE = { done: "✅ 書き出しました", canceled: "", retry: "準備ができました。もう一度押すと保存できます" };
 
 const IS = {
   width: "100%", padding: "10px 14px", borderRadius: 10,
@@ -305,15 +395,17 @@ const NAV = [
   { key: "summary", label: "💴精算" },
 ];
 
-function ConfirmDialog({ icon = "🗑", title = "削除の確認", message, confirmLabel = "削除する", danger = true, onConfirm, onCancel }) {
+function ConfirmDialog({ icon = "🗑", title = "削除の確認", message, confirmLabel = "削除する", danger = true, cancelLabel = "キャンセル", extraLabel, onExtra, onConfirm, onCancel }) {
+  const base = { padding: "12px", borderRadius: 10, fontSize: 14, cursor: "pointer", fontFamily: FONT };
   return React.createElement('div', { style: { position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 10000, padding: 24 } },
     React.createElement('div', { style: { background: "#1e2a45", borderRadius: 16, padding: "24px 20px", border: "1px solid rgba(255,255,255,0.12)", width: "100%", maxWidth: 320, textAlign: "center" } },
       React.createElement('div', { style: { fontSize: 32, marginBottom: 12 } }, icon),
       React.createElement('div', { style: { fontSize: 15, color: "#fff", fontWeight: 700, marginBottom: 8 } }, title),
       React.createElement('div', { style: { fontSize: 13, color: "#aaa", marginBottom: 24, lineHeight: 1.6, whiteSpace: "pre-line" } }, message),
-      React.createElement('div', { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 } },
-        React.createElement('button', { onClick: onCancel, style: { padding: "12px", borderRadius: 10, border: "1px solid rgba(255,255,255,0.15)", background: "rgba(255,255,255,0.07)", color: "#aaa", fontSize: 14, cursor: "pointer", fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif" } }, "キャンセル"),
-        React.createElement('button', { onClick: onConfirm, style: { padding: "12px", borderRadius: 10, border: "none", background: danger ? "rgba(255,80,80,0.7)" : "linear-gradient(135deg,#7ec8e3,#0d9bda)", color: "#fff", fontSize: 14, fontWeight: 700, cursor: "pointer", fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif" } }, confirmLabel)
+      React.createElement('div', { style: { display: "flex", flexDirection: extraLabel ? "column-reverse" : "row", gap: 10 } },
+        React.createElement('button', { onClick: onCancel, style: { ...base, flex: 1, border: "1px solid rgba(255,255,255,0.15)", background: "rgba(255,255,255,0.07)", color: "#aaa" } }, cancelLabel),
+        extraLabel && React.createElement('button', { onClick: onExtra, style: { ...base, flex: 1, border: "none", background: "rgba(255,100,100,0.15)", color: "#ff9999" } }, extraLabel),
+        React.createElement('button', { onClick: onConfirm, style: { ...base, flex: 1, border: "none", background: danger ? "rgba(255,80,80,0.7)" : "linear-gradient(135deg,#7ec8e3,#0d9bda)", color: "#fff", fontWeight: 700 } }, confirmLabel)
       )
     )
   );
@@ -372,16 +464,22 @@ function MainApp({ user, onLogout }) {
   const [fixedData,    setFixedData]    = useState({});
   const [fixedInputs,  setFixedInputs]  = useState({});
   const [wifeData,     setWifeData]     = useState({});
-  const [wifeRows,     setWifeRows]     = useState([]);
+  const [rows,         setRows]         = useState([]);   // 立替画面の入力欄（夫・妻共通）
   const [husbandData,  setHusbandData]  = useState({});
-  const [husbandRows,  setHusbandRows]  = useState([]);
   const [tatekaeWho,   setTatekaeWho]   = useState("husband");
   const [confirmTarget,setConfirmTarget]= useState(null);
   // 売電収入
   const [solarData,    setSolarData]    = useState({});  // { "2025-07": 12000, ... }
-  const [solarInput,   setSolarInput]   = useState("");  // 固定費画面の入力欄
+  const [itemRows,     setItemRows]     = useState([]);   // 設定画面の「固定費の項目」の入力欄
+  const formRef = useRef(null);                          // 表示中の入力欄 { key: どの画面・月・人か, saved: 読み込んだ時点の保存内容 }
+  const [leaveDialog,  setLeaveDialog]  = useState(null); // 未保存の警告 { action: 移動の処理 }
+  const [editEntry,    setEditEntry]    = useState(null); // 編集中の明細 { id, before, values }
+  const [lastBackup,   setLastBackup]   = useState(null); // 最後に全データを書き出した日時
+  const [backupState,  setBackupState]  = useState({ busy: false, message: "" });
 
   const currentMonth = getMonthKey(todayJST());
+  const visibleItems = visibleFixedItems(settings); // 今の固定費の項目
+  const itemsKey     = JSON.stringify(visibleItems);
   // ヘッダーの割合：月を選ぶ画面ではその月、それ以外では今月のもの
   const hRatio = ratioFor(settings, view === "add" || view === "settings" ? currentMonth : selMonth);
   const wRatio = 1 - hRatio;
@@ -403,11 +501,9 @@ function MainApp({ user, onLogout }) {
       sub("wife",    setWifeData),
       sub("husband", setHusbandData),
       sub("solar",   setSolarData),
-      sub("meta",    d => setKnownMonths(d.months || [])),
+      sub("meta",    d => { setKnownMonths(d.months || []); setLastBackup(d.lastBackupAt || null); }),
       sub("settings", d => {
-        const st = { ...DEFAULT_SETTINGS, ...d };
-        setSettings(st); setEditSets(st);
-        setEditIncome({ from: "", ...incomeFor(st, "9999-12") });
+        setSettings({ ...DEFAULT_SETTINGS, ...d });
       }),
     ];
     return () => unsubs.forEach(u => u());
@@ -462,21 +558,28 @@ function MainApp({ user, onLogout }) {
     };
   }, [view]);
 
+  // 入力欄に保存済みの内容を読み込む。
+  // 表示中に相手が保存したときは、自分が直した欄を残したまま、それ以外を最新にする
+  function loadForm(key, saved, setForm, merge) {
+    const prev = formRef.current;
+    setForm(mine => prev && prev.key === key ? merge(mine, prev.saved, saved) : saved);
+    formRef.current = { key, saved };
+  }
   useEffect(() => {
-    if (view !== "fixed") return;
-    const ex = fixedData[selMonth] || {};
-    const init = {};
-    FIXED_ITEMS.forEach(k => { init[k] = ex[k] || ""; });
-    setFixedInputs(init);
-    // 売電収入の入力欄も月に合わせてセット
-    setSolarInput(String(solarData[selMonth] || ""));
-  }, [view, selMonth, fixedData, solarData]);
-
+    if (view === "fixed") loadForm(formKey, savedFixed, setFixedInputs, mergeFixed);
+  }, [view, selMonth, fixedData, solarData, itemsKey]);
   useEffect(() => {
-    if (view !== "tatekae") return;
-    if (tatekaeWho === "wife") setWifeRows(wifeData[selMonth] || []);
-    else setHusbandRows(husbandData[selMonth] || []);
+    if (view === "settings") loadForm(formKey, visibleItems, setItemRows, mergeRows);
+  }, [view, itemsKey]);
+  // 設定画面の入力欄は、その欄の保存内容が変わったときだけ読み込み直す（別の欄を保存しても消えない）
+  useEffect(() => { setEditSets(settings); }, [settings.husbandName, settings.wifeName]);
+  useEffect(() => { setEditIncome({ from: "", ...incomeFor(settings, "9999-12") }); }, [JSON.stringify([settings.incomeByMonth, settings.husbandIncome, settings.wifeIncome])]);
+  useEffect(() => {
+    if (view === "tatekae") loadForm(formKey, savedRows, setRows, mergeRows);
   }, [view, selMonth, tatekaeWho, wifeData, husbandData]);
+  useEffect(() => {
+    if (view !== "fixed" && view !== "tatekae" && view !== "settings") formRef.current = null;
+  }, [view]);
 
   useEffect(() => {
     refreshToday();
@@ -505,6 +608,34 @@ function MainApp({ user, onLogout }) {
   const catTotals     = calcCategoryTotals(monthEntries);
   const catGrandTotal = CATEGORIES.reduce((s, c) => s + (catTotals[c] || 0), 0);
 
+  // 立替・固定費：保存済みの内容と、未保存の変更があるかどうか
+  const formKey      = view === "settings" ? view : view + "/" + selMonth + (view === "tatekae" ? "/" + tatekaeWho : "");
+  const monthItems   = fixedItemsForMonth(settings, fixedAmounts);
+  const savedFixed   = { solar: solarAmount ? String(solarAmount) : "" };
+  monthItems.forEach(it => { savedFixed[it.id] = String(fixedAmounts[it.id] || ""); });
+  const savedRows  = tatekaeWho === "wife" ? wifeOnlyItems : husbandOnlyItems;
+  const filledRows = rows.filter(isFilled);
+  const formLoaded = !!formRef.current && formRef.current.key === formKey;
+  const isSavedItem = id => visibleItems.some(it => it.id === id);
+  const filledItems = itemRows.filter(r => isSavedItem(r.id) || r.name.trim()); // 名前が空の新しい行は無視
+  const dirty = formLoaded && (
+    view === "fixed"     ? Object.keys(savedFixed).some(k => toNum(fixedInputs[k]) !== toNum(savedFixed[k]))
+    : view === "tatekae" ? !sameRows(filledRows, savedRows)
+    : !sameRows(filledItems, visibleItems));
+
+  // 画面・月・人を切り替える前に必ず通す。未保存の変更があれば確認する
+  function leave(action) { if (dirty) setLeaveDialog({ action }); else action(); }
+  async function saveAndLeave() {
+    const { action } = leaveDialog; setLeaveDialog(null);
+    if (await (view === "fixed" ? handleSaveFixed() : view === "tatekae" ? handleSaveTatekae() : handleSaveItems())) action();
+  }
+  useEffect(() => { // PCでタブを閉じる・再読み込みするとき
+    if (!dirty) return;
+    const warn = e => { e.preventDefault(); e.returnValue = ""; };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty]);
+
   // 読み込みが終わるまでは金額や入力欄を出さない（途中の数字を見せない・空欄で上書きさせない）
   const dataReady = {
     fixed:   ready.fixed && ready.solar,
@@ -520,7 +651,7 @@ function MainApp({ user, onLogout }) {
   async function run(write) {
     setSyncing(true);
     try { await write(); return true; }
-    catch(e) { showToast("⚠ 保存失敗: " + e.message); return false; }
+    catch(e) { showToast(e.code === "not-found" ? "この明細はすでに削除されています" : "⚠ 保存失敗: " + e.message); return false; }
     finally  { setSyncing(false); }
   }
   const fsSet = (docFn, data) => run(() => docFn().set(data, { merge: true }));
@@ -556,15 +687,72 @@ function MainApp({ user, onLogout }) {
     if (await run(() => COL().doc(id).delete())) showToast("削除しました");
   }
 
-  async function handleSaveFixed() {
-    const ok = await fsSet(DOC.fixed, { [selMonth]: { ...fixedInputs } })
-      // 売電収入も同時に保存
-      && await fsSet(DOC.solar, { [selMonth]: parseInt(solarInput) || 0 });
-    if (ok) showToast("保存しました");
+  function requestEdit(e) {
+    setEditEntry({ id: e.id, before: e, values: { payer: e.payer, category: e.category, date: e.date, amount: String(e.amount), note: e.note || "" } });
+  }
+  async function handleSaveEdit() {
+    if (savingRef.current) return;
+    const { id, before, values: v } = editEntry;
+    if (!isDate(v.date)) { showToast("日付を入力してください"); return; }
+    const amt = parseInt(v.amount, 10);
+    if (!amt || amt <= 0) { showToast("金額を入力してください"); return; }
+    const after = { payer: v.payer, category: v.category, date: v.date, entryMonth: getMonthKey(v.date), amount: amt, note: v.note.trim() };
+    // 直した項目だけを送る（相手が同時に別の項目を直していても上書きしない）
+    const patch = {};
+    Object.keys(after).forEach(k => { if (after[k] !== before[k]) patch[k] = after[k]; });
+    if (Object.keys(patch).length === 0) { setEditEntry(null); return; }
+    savingRef.current = true; setSaving(true);
+    const ok = await run(() => {
+      const batch = db.batch();
+      batch.update(COL().doc(id), { ...patch, updatedAt: Date.now() }); // 削除済みの明細は復活させずエラーにする
+      if (patch.entryMonth) batch.set(DOC.meta(), { months: FieldValue.arrayUnion(patch.entryMonth) }, { merge: true });
+      return batch.commit();
+    });
+    savingRef.current = false; setSaving(false);
+    if (!ok) return;
+    setEditEntry(null);
+    showToast(patch.entryMonth ? "保存しました（" + getMonthLabel(patch.entryMonth) + "へ移動）" : "保存しました");
   }
 
-  async function handleSaveWife() { const valid = wifeRows.filter(r => r.name.trim() || parseInt(r.amount) > 0); if (await fsSet(DOC.wife, { [selMonth]: valid })) showToast("保存しました"); }
-  async function handleSaveHusband() { const valid = husbandRows.filter(r => r.name.trim() || parseInt(r.amount) > 0); if (await fsSet(DOC.husband, { [selMonth]: valid })) showToast("保存しました"); }
+  async function handleSaveFixed() {
+    const { solar, ...fixed } = fixedInputs;
+    const ok = await fsSet(DOC.fixed, { [selMonth]: fixed })
+      // 売電収入も同時に保存
+      && await fsSet(DOC.solar, { [selMonth]: toNum(solar) });
+    if (ok) showToast("保存しました");
+    return ok;
+  }
+
+  async function handleSaveTatekae() {
+    const ok = await fsSet(tatekaeWho === "wife" ? DOC.wife : DOC.husband, { [selMonth]: filledRows });
+    if (ok) { setRows(p => p.filter(isFilled)); showToast("保存しました"); }
+    return ok;
+  }
+
+  // 固定費の項目を保存する
+  async function handleSaveItems() {
+    const list = filledItems.map(r => ({ id: r.id, name: r.name.trim() }));
+    if (list.some(r => !r.name)) { showToast("名前が空の項目があります"); return false; }
+    const twice = list.find((r, i) => list.findIndex(x => x.name === r.name) !== i);
+    if (twice) { showToast("「" + twice.name + "」が2つあります"); return false; }
+    const all = fixedItemMap(settings), next = {};
+    const saved = list.map((r, order) => {
+      // 以前削除した項目と同じ名前で追加したときは、その項目を元に戻す（過去の記録とつながる）
+      const old = isSavedItem(r.id) ? null : Object.keys(all).find(id => all[id].hidden && all[id].name === r.name);
+      const id  = old || r.id;
+      next[id] = { name: r.name, order, hidden: false };
+      return { id, name: r.name };
+    });
+    Object.keys(all).forEach(id => { if (!next[id]) next[id] = { ...all[id], hidden: true }; });
+    if (!await fsSet(DOC.settings, { fixedItems: next })) return false;
+    formRef.current = { key: "settings", saved }; setItemRows(saved);
+    showToast("保存しました");
+    return true;
+  }
+  function addItem()          { setItemRows(p => [...p, { id: "f_" + Date.now() + "_" + p.length, name: "" }]); }
+  function removeItem(id)     { setItemRows(p => p.filter(r => r.id !== id)); }
+  function renameItem(id, v)  { setItemRows(p => p.map(r => r.id === id ? { ...r, name: v } : r)); }
+  function moveItem(i, step)  { setItemRows(p => { const q = p.slice(); [q[i], q[i + step]] = [q[i + step], q[i]]; return q; }); }
 
   async function handleSaveNames() {
     const h = (editSets.husbandName || "").trim(), w = (editSets.wifeName || "").trim();
@@ -593,11 +781,22 @@ function MainApp({ user, onLogout }) {
     const value = d.mode === "delete" ? FieldValue.delete() : { husbandIncome: d.husbandIncome, wifeIncome: d.wifeIncome };
     if (await fsSet(DOC.settings, { incomeByMonth: { [d.from]: value } })) showToast(d.mode === "delete" ? "取り消しました" : "保存しました");
   }
-  function handleExport() { exportCSV(selMonth, monthEntries, fixedAmounts, husbandOnlyItems, wifeOnlyItems, S, settings, solarAmount); showToast("CSVをダウンロードしました"); }
+  async function handleExport() {
+    const status = await exportCSV(selMonth, monthEntries, fixedAmounts, husbandOnlyItems, wifeOnlyItems, S, settings, solarAmount);
+    if (status === "done") showToast("CSVを書き出しました");
+  }
+  async function handleBackup() {
+    setBackupState({ busy: true, message: "" });
+    try {
+      const status = await exportBackup();
+      setBackupState({ busy: false, message: BACKUP_MESSAGE[status] });
+      if (status === "done") DOC.meta().set({ lastBackupAt: Date.now() }, { merge: true }).catch(() => {});
+    } catch (e) { setBackupState({ busy: false, message: "⚠ 書き出せませんでした: " + e.message }); }
+  }
 
-  function addRow(who) { const row = { id: Date.now(), name: "", amount: "" }; who === "wife" ? setWifeRows(p => [...p, row]) : setHusbandRows(p => [...p, row]); }
-  function removeRow(who, id) { who === "wife" ? setWifeRows(p => p.filter(r => r.id !== id)) : setHusbandRows(p => p.filter(r => r.id !== id)); }
-  function updateRow(who, id, f, v) { who === "wife" ? setWifeRows(p => p.map(r => r.id === id ? { ...r, [f]: v } : r)) : setHusbandRows(p => p.map(r => r.id === id ? { ...r, [f]: v } : r)); }
+  function addRow()            { setRows(p => [...p, { id: Date.now(), name: "", amount: "" }]); }
+  function removeRow(id)       { setRows(p => p.filter(r => r.id !== id)); }
+  function updateRow(id, f, v) { setRows(p => p.map(r => r.id === id ? { ...r, [f]: v } : r)); }
 
   const card = { background: "rgba(255,255,255,0.05)", borderRadius: 14, padding: 16, border: "1px solid rgba(255,255,255,0.08)" };
   const navBtn = (active) => ({ padding: "9px 2px", borderRadius: 10, border: "none", cursor: "pointer", background: active ? "linear-gradient(135deg,#7ec8e3,#0d9bda)" : "rgba(255,255,255,0.06)", color: active ? "#fff" : "#aaa", fontWeight: active ? 700 : 400, fontSize: 10, width: "100%", whiteSpace: "nowrap", overflow: "hidden", fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif" });
@@ -606,16 +805,63 @@ function MainApp({ user, onLogout }) {
   const fmt = n => Math.round(n).toLocaleString();
   const addBtnAdded = addedKey !== null;
 
-  const rows    = tatekaeWho === "wife" ? wifeRows : husbandRows;
   const accent  = tatekaeWho === "husband" ? "#7ec8e3" : "#ffb4a2";
   const tIcon   = tatekaeWho === "husband" ? H_ICON : W_ICON;
   const tName   = tatekaeWho === "husband" ? settings.husbandName : settings.wifeName;
-  const onSaveT = tatekaeWho === "husband" ? handleSaveHusband : handleSaveWife;
 
-  function MonthSelect() {
-    return React.createElement('select', { value: selMonth, onChange: e => setSelMonth(e.target.value), style: IS },
-      allMonths.map(m => React.createElement('option', { key: m, value: m }, getMonthLabel(m)))
+  // 月の選択（‹ 前月 ｜ 選択欄 ｜ 翌月 ›）。来月分まで先に入力できる
+  const firstMonth = allMonths[allMonths.length - 1];
+  const lastMonth  = [addMonths(currentMonth, 1), allMonths[0]].sort().pop();
+  function goMonth(m) { if (m !== selMonth) leave(() => setSelMonth(m)); }
+  function monthBar() {
+    const arrow = (text, m) => {
+      const on = m >= firstMonth && m <= lastMonth;
+      return React.createElement('button', { onClick: () => goMonth(m), disabled: !on, style: { flexShrink: 0, padding: "0 12px", borderRadius: 10, border: "1.5px solid rgba(126,200,227,0.3)", background: "rgba(126,200,227,0.1)", color: "#7ec8e3", fontSize: 13, fontWeight: 700, whiteSpace: "nowrap", cursor: on ? "pointer" : "default", opacity: on ? 1 : 0.3, fontFamily: FONT } }, text);
+    };
+    return React.createElement('div', { style: { display: "flex", gap: 8 } },
+      arrow("‹ 前月", addMonths(selMonth, -1)),
+      React.createElement('select', { value: selMonth, onChange: e => goMonth(e.target.value), style: { ...IS, flex: 1, minWidth: 0 } },
+        allMonths.map(m => React.createElement('option', { key: m, value: m }, getMonthLabel(m)))
+      ),
+      arrow("翌月 ›", addMonths(selMonth, 1))
     );
+  }
+  function unsavedNote() {
+    return dirty && React.createElement('div', { style: { fontSize: 12, color: "#ffd250", textAlign: "center", margin: "2px 0 8px" } }, "● 保存していない変更があります");
+  }
+  // 明細の入力欄（「入力」画面と、一覧からの「編集」で共通）
+  function entryFields(v, set) {
+    const cats = v.category && !CATEGORIES.includes(v.category) ? [...CATEGORIES, v.category] : CATEGORIES;
+    return [
+        React.createElement('div', { key: 0 },
+          React.createElement('span', { style: lbl }, "支払った人"),
+          React.createElement('div', { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 } },
+            ["husband","wife"].map(p => React.createElement('button', { key: p, onClick: () => set("payer", p), style: { padding: "14px 8px", borderRadius: 12, cursor: "pointer", border: v.payer === p ? "2px solid #7ec8e3" : "2px solid rgba(255,255,255,0.08)", background: v.payer === p ? "rgba(126,200,227,0.15)" : "rgba(255,255,255,0.04)", color: v.payer === p ? "#7ec8e3" : "#888", fontSize: 16, fontWeight: 700, fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif" } },
+              (p === "husband" ? H_ICON : W_ICON) + "　" + (p === "husband" ? settings.husbandName : settings.wifeName)
+            ))
+          )
+        ),
+        React.createElement('div', { key: 1 },
+          React.createElement('span', { style: lbl }, "カテゴリ"),
+          React.createElement('div', { style: { display: "flex", flexWrap: "wrap", gap: 8 } },
+            cats.map(c => React.createElement('button', { key: c, onClick: () => set("category", c), style: { padding: "6px 14px", borderRadius: 20, cursor: "pointer", border: v.category === c ? "1.5px solid #7ec8e3" : "1.5px solid rgba(255,255,255,0.1)", background: v.category === c ? "rgba(126,200,227,0.15)" : "transparent", color: v.category === c ? "#7ec8e3" : "#aaa", fontSize: 13, fontWeight: v.category === c ? 700 : 400, fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif" } }, c))
+          )
+        ),
+        React.createElement('div', { key: 2 },
+          React.createElement('span', { style: lbl }, "日付"),
+          React.createElement('div', { style: DATE_WRAPPER },
+            React.createElement('input', { type: "date", value: v.date, onChange: e => set("date", e.target.value), style: DATE_IS })
+          )
+        ),
+        React.createElement('div', { key: 3 },
+          React.createElement('span', { style: lbl }, "金額（円）"),
+          React.createElement('input', { type: "number", placeholder: "例: 1500", value: v.amount, onChange: e => set("amount", e.target.value), style: IS })
+        ),
+        React.createElement('div', { key: 4 },
+          React.createElement('span', { style: lbl }, "メモ（任意）"),
+          React.createElement('input', { type: "text", placeholder: "例: スーパー", value: v.note, onChange: e => set("note", e.target.value), style: IS })
+        )
+    ];
   }
   function PayerTag({ p }) {
     const isH = p === "husband";
@@ -650,6 +896,26 @@ function MainApp({ user, onLogout }) {
       onConfirm: handleIncomeConfirmed, onCancel: () => setIncomeDialog(null),
     }),
 
+    leaveDialog && React.createElement(ConfirmDialog, {
+      icon: "📝", danger: false, title: "保存していない入力があります",
+      message: (view === "settings" ? "固定費の項目の変更" : getMonthLabel(selMonth) + "の" + (view === "fixed" ? "固定費・売電収入" : tName + "の立替")) + "がまだ保存されていません。",
+      confirmLabel: "保存して移動する", extraLabel: "保存せずに移動する", cancelLabel: "入力に戻る",
+      onConfirm: saveAndLeave,
+      onExtra: () => { const { action } = leaveDialog; setLeaveDialog(null); action(); },
+      onCancel: () => setLeaveDialog(null),
+    }),
+    // 明細の編集
+    editEntry && React.createElement('div', { style: { position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 9000, padding: 16 } },
+      React.createElement('div', { role: "dialog", style: { background: "#1e2a45", borderRadius: 16, padding: "20px 18px", border: "1px solid rgba(255,255,255,0.12)", width: "100%", maxWidth: 420, maxHeight: "90vh", overflowY: "auto", display: "flex", flexDirection: "column", gap: 14 } },
+        React.createElement('div', { style: { fontSize: 15, color: "#fff", fontWeight: 700, textAlign: "center" } }, "✏️ 明細の編集"),
+        ...entryFields(editEntry.values, (k, val) => setEditEntry(p => ({ ...p, values: { ...p.values, [k]: val } }))),
+        React.createElement('div', { style: { display: "flex", gap: 10, marginTop: 2 } },
+          React.createElement('button', { onClick: () => setEditEntry(null), disabled: saving, style: { flex: 1, padding: "12px", borderRadius: 10, border: "1px solid rgba(255,255,255,0.15)", background: "rgba(255,255,255,0.07)", color: "#aaa", fontSize: 14, cursor: "pointer", fontFamily: FONT } }, "キャンセル"),
+          React.createElement('button', { onClick: handleSaveEdit, disabled: saving, style: { ...primaryBtn, flex: 1, padding: "12px", fontSize: 14 } }, saving ? "保存中…" : "保存する")
+        )
+      )
+    ),
+
     // ヘッダー
     React.createElement('div', { style: { padding: "18px 18px 0", display: "flex", justifyContent: "space-between", alignItems: "center" } },
       React.createElement('div', null,
@@ -659,14 +925,14 @@ function MainApp({ user, onLogout }) {
       React.createElement('div', { style: { display: "flex", alignItems: "center", gap: 8 } },
         syncing && React.createElement('div', { style: { fontSize: 11, color: "#7ec8e3" } }, "同期中…"),
         React.createElement('div', { style: { background: "rgba(126,200,227,0.1)", border: "1px solid rgba(126,200,227,0.3)", borderRadius: 10, padding: "5px 8px", fontSize: 11, color: "#7ec8e3" } }, H_ICON + " " + Math.round(hRatio * 100) + "% ／ " + W_ICON + " " + Math.round(wRatio * 100) + "%"),
-        React.createElement('button', { onClick: () => setView(v => v === "settings" ? "add" : "settings"), style: { background: view === "settings" ? "rgba(180,180,180,0.18)" : "rgba(255,255,255,0.07)", border: view === "settings" ? "1px solid #aaa" : "1px solid rgba(255,255,255,0.15)", borderRadius: 7, width: 30, height: 30, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 18, color: "#b0b0b0", padding: 0, flexShrink: 0 } }, "⚙")
+        React.createElement('button', { onClick: () => leave(() => setView(view === "settings" ? "add" : "settings")), style: { background: view === "settings" ? "rgba(180,180,180,0.18)" : "rgba(255,255,255,0.07)", border: view === "settings" ? "1px solid #aaa" : "1px solid rgba(255,255,255,0.15)", borderRadius: 7, width: 30, height: 30, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 18, color: "#b0b0b0", padding: 0, flexShrink: 0 } }, "⚙")
       )
     ),
 
     // ナビ
     React.createElement('div', { style: { padding: "10px 18px 0" } },
       React.createElement('div', { style: { display: "flex", gap: 5 } },
-        NAV.map(t => React.createElement('button', { key: t.key, onClick: () => setView(t.key), style: navBtn(view === t.key && view !== "settings") }, t.label))
+        NAV.map(t => React.createElement('button', { key: t.key, onClick: () => { if (t.key !== view) leave(() => setView(t.key)); }, style: navBtn(view === t.key && view !== "settings") }, t.label))
       )
     ),
 
@@ -675,48 +941,21 @@ function MainApp({ user, onLogout }) {
 
       errorText && React.createElement('div', { style: { ...card, borderColor: "rgba(255,100,100,0.4)", color: "#ff9999", fontSize: 13, lineHeight: 1.6, marginBottom: 14 } }, "データを読み込めませんでした。通信状況を確認して、開き直してください。（" + errorText + "）"),
       !errorText && view !== "add" && !dataReady[view] && React.createElement('div', { style: { display: "flex", flexDirection: "column", gap: 12 } },
-        view !== "settings" && React.createElement(MonthSelect),
+        view !== "settings" && monthBar(),
         React.createElement('div', { style: { textAlign: "center", color: "#7ec8e3", padding: "40px 0", fontSize: 13 } }, "読み込み中…")
       ),
 
       // 🧾 入力
       view === "add" && React.createElement('div', { style: { display: "flex", flexDirection: "column", gap: 14 } },
-        React.createElement('div', null,
-          React.createElement('span', { style: lbl }, "支払った人"),
-          React.createElement('div', { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 } },
-            ["husband","wife"].map(p => React.createElement('button', { key: p, onClick: () => setPayer(p), style: { padding: "14px 8px", borderRadius: 12, cursor: "pointer", border: payer === p ? "2px solid #7ec8e3" : "2px solid rgba(255,255,255,0.08)", background: payer === p ? "rgba(126,200,227,0.15)" : "rgba(255,255,255,0.04)", color: payer === p ? "#7ec8e3" : "#888", fontSize: 16, fontWeight: 700, fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif" } },
-              (p === "husband" ? H_ICON : W_ICON) + "　" + (p === "husband" ? settings.husbandName : settings.wifeName)
-            ))
-          )
-        ),
-        React.createElement('div', null,
-          React.createElement('span', { style: lbl }, "カテゴリ"),
-          React.createElement('div', { style: { display: "flex", flexWrap: "wrap", gap: 8 } },
-            CATEGORIES.map(c => React.createElement('button', { key: c, onClick: () => setCategory(c), style: { padding: "6px 14px", borderRadius: 20, cursor: "pointer", border: category === c ? "1.5px solid #7ec8e3" : "1.5px solid rgba(255,255,255,0.1)", background: category === c ? "rgba(126,200,227,0.15)" : "transparent", color: category === c ? "#7ec8e3" : "#aaa", fontSize: 13, fontWeight: category === c ? 700 : 400, fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif" } }, c))
-          )
-        ),
-        React.createElement('div', null,
-          React.createElement('span', { style: lbl }, "日付"),
-          React.createElement('div', { style: DATE_WRAPPER },
-            React.createElement('input', { type: "date", value: date, onChange: e => setDate(e.target.value), style: DATE_IS })
-          )
-        ),
-        React.createElement('div', null,
-          React.createElement('span', { style: lbl }, "金額（円）"),
-          React.createElement('input', { type: "number", placeholder: "例: 1500", value: amount, onChange: e => setAmount(e.target.value), style: IS })
-        ),
-        React.createElement('div', null,
-          React.createElement('span', { style: lbl }, "メモ（任意）"),
-          React.createElement('input', { type: "text", placeholder: "例: スーパー", value: note, onChange: e => setNote(e.target.value), style: IS })
-        ),
+        ...entryFields({ payer, category, date, amount, note }, (k, val) => ({ payer: setPayer, category: setCategory, date: setDate, amount: setAmount, note: setNote })[k](val)),
         React.createElement('button', { onClick: handleAdd, disabled: addBtnAdded || saving, style: { padding: "14px", fontSize: 15, borderRadius: 12, width: "100%", border: "none", cursor: addBtnAdded ? "default" : "pointer", fontWeight: 700, fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif", background: addBtnAdded ? "linear-gradient(135deg,#4caf50,#2e7d32)" : "linear-gradient(135deg,#7ec8e3,#0d9bda)", color: "#fff", transition: "background 0.3s" } }, addBtnAdded ? "✅ 追加しました！" : saving ? "保存中…" : "追加する")
       ),
 
       // 💸 立替
       show("tatekae") && React.createElement('div', { style: { display: "flex", flexDirection: "column", gap: 14 } },
-        React.createElement(MonthSelect),
+        monthBar(),
         React.createElement('div', { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 } },
-          ["husband","wife"].map(who => React.createElement('button', { key: who, onClick: () => setTatekaeWho(who), style: { padding: "13px 8px", borderRadius: 12, cursor: "pointer", border: tatekaeWho === who ? "2px solid " + (who === "husband" ? "#7ec8e3" : "#ffb4a2") : "2px solid rgba(255,255,255,0.08)", background: tatekaeWho === who ? (who === "husband" ? "rgba(126,200,227,0.15)" : "rgba(255,180,162,0.15)") : "rgba(255,255,255,0.04)", color: tatekaeWho === who ? (who === "husband" ? "#7ec8e3" : "#ffb4a2") : "#888", fontSize: 15, fontWeight: 700, fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif" } },
+          ["husband","wife"].map(who => React.createElement('button', { key: who, onClick: () => { if (who !== tatekaeWho) leave(() => setTatekaeWho(who)); }, style: { padding: "13px 8px", borderRadius: 12, cursor: "pointer", border: tatekaeWho === who ? "2px solid " + (who === "husband" ? "#7ec8e3" : "#ffb4a2") : "2px solid rgba(255,255,255,0.08)", background: tatekaeWho === who ? (who === "husband" ? "rgba(126,200,227,0.15)" : "rgba(255,180,162,0.15)") : "rgba(255,255,255,0.04)", color: tatekaeWho === who ? (who === "husband" ? "#7ec8e3" : "#ffb4a2") : "#888", fontSize: 15, fontWeight: 700, fontFamily: "'Hiragino Sans','Yu Gothic',sans-serif" } },
             (who === "husband" ? H_ICON : W_ICON) + "　" + (who === "husband" ? settings.husbandName : settings.wifeName) + "が立替"
           ))
         ),
@@ -724,12 +963,13 @@ function MainApp({ user, onLogout }) {
           React.createElement('div', { style: { fontSize: 13, color: accent, marginBottom: 12, fontWeight: 700 } }, tIcon + " " + tName + "が立替えた費用"),
           rows.length === 0 && React.createElement('div', { style: { color: "#666", fontSize: 13, textAlign: "center", padding: "12px 0" } }, "まだ項目がありません"),
           rows.map(r => React.createElement('div', { key: r.id, style: { display: "flex", gap: 8, marginBottom: 8, alignItems: "center" } },
-            React.createElement('input', { type: "text", placeholder: "項目名", value: r.name, onChange: e => updateRow(tatekaeWho, r.id, "name", e.target.value), style: { ...IS, flex: 2 } }),
-            React.createElement('input', { type: "number", placeholder: "金額", value: r.amount, onChange: e => updateRow(tatekaeWho, r.id, "amount", e.target.value), style: { ...IS, flex: 1 } }),
-            React.createElement('button', { onClick: () => removeRow(tatekaeWho, r.id), style: { background: "rgba(255,100,100,0.2)", border: "none", color: "#ff9999", borderRadius: 8, padding: "8px 10px", cursor: "pointer", fontSize: 14, flexShrink: 0 } }, "✕")
+            React.createElement('input', { type: "text", placeholder: "項目名", value: r.name, onChange: e => updateRow(r.id, "name", e.target.value), style: { ...IS, flex: 2 } }),
+            React.createElement('input', { type: "number", placeholder: "金額", value: r.amount, onChange: e => updateRow(r.id, "amount", e.target.value), style: { ...IS, flex: 1 } }),
+            React.createElement('button', { onClick: () => removeRow(r.id), style: { background: "rgba(255,100,100,0.2)", border: "none", color: "#ff9999", borderRadius: 8, padding: "8px 10px", cursor: "pointer", fontSize: 14, flexShrink: 0 } }, "✕")
           )),
-          React.createElement('button', { onClick: () => addRow(tatekaeWho), style: { ...primaryBtn, width: "100%", marginBottom: 8, background: "rgba(255,255,255,0.07)", color: accent, border: "1px solid " + accent + "55" } }, "＋ 行を追加"),
-          React.createElement('button', { onClick: onSaveT, style: { ...primaryBtn, width: "100%" } }, "保存する"),
+          React.createElement('button', { onClick: addRow, style: { ...primaryBtn, width: "100%", marginBottom: 8, background: "rgba(255,255,255,0.07)", color: accent, border: "1px solid " + accent + "55" } }, "＋ 行を追加"),
+          unsavedNote(),
+          React.createElement('button', { onClick: handleSaveTatekae, style: { ...primaryBtn, width: "100%" } }, "保存する"),
           rows.length > 0 && React.createElement('div', { style: { marginTop: 12, paddingTop: 10, borderTop: "1px solid rgba(255,255,255,0.08)", display: "flex", justifyContent: "space-between", alignItems: "center" } },
             React.createElement('span', { style: { fontSize: 12, color: "#aaa" } }, "合計"),
             React.createElement('span', { style: { fontSize: 16, fontWeight: 700, color: accent } }, "¥" + rows.reduce((s, r) => s + (parseInt(r.amount) || 0), 0).toLocaleString())
@@ -739,13 +979,14 @@ function MainApp({ user, onLogout }) {
 
       // 🏠 固定費（売電収入セクション追加）
       show("fixed") && React.createElement('div', { style: { display: "flex", flexDirection: "column", gap: 14 } },
-        React.createElement(MonthSelect),
+        monthBar(),
         // 固定費入力
         React.createElement('div', { style: card },
           React.createElement('div', { style: { fontSize: 13, color: "#7ec8e3", marginBottom: 12, fontWeight: 700 } }, "固定費入力"),
-          FIXED_ITEMS.map(k => React.createElement('div', { key: k, style: { marginBottom: 10 } },
-            React.createElement('span', { style: { ...lbl, marginBottom: 4 } }, k),
-            React.createElement('input', { type: "number", placeholder: "金額（円）", value: fixedInputs[k] || "", onChange: e => setFixedInputs(p => ({ ...p, [k]: e.target.value })), style: IS })
+          monthItems.length === 0 && React.createElement('div', { style: { color: "#666", fontSize: 13, textAlign: "center", padding: "12px 0" } }, "項目がありません（⚙ 設定で追加できます）"),
+          monthItems.map(it => React.createElement('div', { key: it.id, style: { marginBottom: 10 } },
+            React.createElement('span', { style: { ...lbl, marginBottom: 4 } }, it.name + (it.removed ? "（削除済みの項目）" : "")),
+            React.createElement('input', { type: "number", placeholder: "金額（円）", value: fixedInputs[it.id] || "", onChange: e => setFixedInputs(p => ({ ...p, [it.id]: e.target.value })), style: IS })
           ))
         ),
         // ☀️ 売電収入（おまけ）
@@ -759,18 +1000,21 @@ function MainApp({ user, onLogout }) {
           ),
           React.createElement('input', {
             type: "number", placeholder: "例: 12000",
-            value: solarInput,
-            onChange: e => setSolarInput(e.target.value),
+            value: fixedInputs.solar || "",
+            onChange: e => setFixedInputs(p => ({ ...p, solar: e.target.value })),
             style: { ...IS, borderColor: "rgba(255,210,80,0.3)" }
           })
         ),
         // 固定費・売電収入をまとめて保存
-        React.createElement('button', { onClick: handleSaveFixed, style: { ...primaryBtn, width: "100%", padding: "13px" } }, "保存する")
+        React.createElement('div', null,
+          unsavedNote(),
+          React.createElement('button', { onClick: handleSaveFixed, style: { ...primaryBtn, width: "100%", padding: "13px" } }, "保存する")
+        )
       ),
 
       // 📄 一覧
       show("list") && React.createElement('div', { style: { display: "flex", flexDirection: "column", gap: 12 } },
-        React.createElement(MonthSelect),
+        monthBar(),
         monthEntries.length === 0
           ? React.createElement('div', { style: { textAlign: "center", color: "#666", padding: "40px 0", fontSize: 14 } }, "この月の記録はありません")
           : monthEntries.map(e => React.createElement('div', { key: e.id, style: { ...card, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 } },
@@ -781,16 +1025,19 @@ function MainApp({ user, onLogout }) {
               ),
               React.createElement('div', { style: { fontSize: 11, color: "#666" } }, e.date + (e.note ? "　" + e.note : ""))
             ),
-            React.createElement('div', { style: { display: "flex", alignItems: "center", gap: 8 } },
+            React.createElement('div', { style: { display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 8, flexShrink: 0 } },
               React.createElement('div', { style: { fontSize: 16, fontWeight: 700, color: "#fff" } }, "¥" + e.amount.toLocaleString()),
-              React.createElement('button', { onClick: () => requestDelete(e), style: { background: "rgba(255,100,100,0.15)", border: "none", color: "#ff9999", borderRadius: 8, padding: "6px 9px", cursor: "pointer", fontSize: 12 } }, "削除")
+              React.createElement('div', { style: { display: "flex", gap: 8 } },
+                React.createElement('button', { onClick: () => requestEdit(e), style: { background: "rgba(126,200,227,0.15)", border: "none", color: "#7ec8e3", borderRadius: 8, padding: "7px 12px", cursor: "pointer", fontSize: 12, fontFamily: FONT } }, "編集"),
+                React.createElement('button', { onClick: () => requestDelete(e), style: { background: "rgba(255,100,100,0.15)", border: "none", color: "#ff9999", borderRadius: 8, padding: "7px 12px", cursor: "pointer", fontSize: 12, fontFamily: FONT } }, "削除")
+              )
             )
           ))
       ),
 
       // 💴 精算
       show("summary") && React.createElement('div', { style: { display: "flex", flexDirection: "column", gap: 14 } },
-        React.createElement(MonthSelect),
+        monthBar(),
         React.createElement('div', { style: { display: "flex", flexDirection: "column", gap: 10 } },
           React.createElement(SCard, { label: "固定費合計（夫払い）", val: S.fixedTotal, color: "#b8a9ff" }),
           React.createElement('div', { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 } },
@@ -926,6 +1173,31 @@ function MainApp({ user, onLogout }) {
           React.createElement('div', { style: { fontSize: 11, color: "#888", lineHeight: 1.6, marginBottom: 10 } }, "適用開始月より前の精算額は変わりません。"),
           React.createElement('button', { onClick: requestSaveIncome, style: { ...primaryBtn, width: "100%" } }, "年収を登録する")
         ),
+        // 固定費の項目
+        React.createElement('div', { style: card },
+          React.createElement('div', { style: { fontSize: 13, fontWeight: 700, color: "#7ec8e3", marginBottom: 12 } }, "固定費の項目"),
+          itemRows.map((r, i) => {
+            const mini = (text, label, on, onClick, color) => React.createElement('button', { onClick, disabled: !on, "aria-label": label, style: { flexShrink: 0, minWidth: 36, padding: "10px 8px", borderRadius: 8, border: "none", background: color === "red" ? "rgba(255,100,100,0.15)" : "rgba(255,255,255,0.08)", color: color === "red" ? "#ff9999" : "#ccc", fontSize: color === "red" ? 12 : 14, cursor: on ? "pointer" : "default", opacity: on ? 1 : 0.3, fontFamily: FONT } }, text);
+            return React.createElement('div', { key: r.id, style: { display: "flex", gap: 6, marginBottom: 8, alignItems: "center" } },
+              React.createElement('input', { type: "text", placeholder: "例: ガス代", "aria-label": "項目名", value: r.name, onChange: e => renameItem(r.id, e.target.value), style: { ...IS, flex: 1, minWidth: 0 } }),
+              mini("↑", "上へ", i > 0, () => moveItem(i, -1)),
+              mini("↓", "下へ", i < itemRows.length - 1, () => moveItem(i, 1)),
+              mini("削除", "項目を削除", true, () => removeItem(r.id), "red")
+            );
+          }),
+          React.createElement('button', { onClick: addItem, style: { ...primaryBtn, width: "100%", marginBottom: 10, background: "rgba(255,255,255,0.07)", color: "#7ec8e3", border: "1px solid rgba(126,200,227,0.33)" } }, "＋ 項目を追加"),
+          React.createElement('div', { style: { fontSize: 11, color: "#888", lineHeight: 1.7, marginBottom: 10 } }, "削除しても、金額を入れた月の記録と精算額は変わりません。名前を変えると、過去の月にも新しい名前で表示されます。"),
+          unsavedNote(),
+          React.createElement('button', { onClick: handleSaveItems, style: { ...primaryBtn, width: "100%" } }, "項目を保存する")
+        ),
+        // 全期間のバックアップ
+        React.createElement('div', { style: card },
+          React.createElement('div', { style: { fontSize: 13, fontWeight: 700, color: "#7ec8e3", marginBottom: 10 } }, "バックアップ"),
+          React.createElement('div', { style: { fontSize: 12, color: "#aaa", lineHeight: 1.7, marginBottom: 12 } }, "全期間の明細・立替・固定費・売電収入・年収を、1つのCSVに書き出します。家計の全データが入るので、保管場所に注意してください。"),
+          React.createElement('div', { style: { fontSize: 12, color: "#888", marginBottom: 10 } }, "前回の書き出し：" + (lastBackup ? toJSTDate(lastBackup).replace(/-0?/g, "/") : "まだありません")),
+          React.createElement('button', { onClick: handleBackup, disabled: backupState.busy, style: { ...primaryBtn, width: "100%", padding: "12px" } }, backupState.busy ? "準備中…" : "📦 全データを書き出す"),
+          backupState.message && React.createElement('div', { style: { fontSize: 12, color: "#7ec8e3", textAlign: "center", marginTop: 10 } }, backupState.message)
+        ),
         React.createElement('div', { style: { ...card, textAlign: "center" } },
           React.createElement('div', { style: { fontSize: 11, color: "#666", marginBottom: 6 } }, "ログイン中"),
           React.createElement('div', { style: { fontSize: 13, color: "#aaa", marginBottom: 14 } }, user.email),
@@ -968,7 +1240,7 @@ function Boot({ user, onLogout }) {
   }
   async function saveBackup() {
     setBackup("作成中…");
-    try { await exportBackup(); setBackup("✅ 書き出しました"); } catch (e) { setBackup("⚠ 失敗: " + e.message); }
+    try { setBackup(BACKUP_MESSAGE[await exportBackup()]); } catch (e) { setBackup("⚠ 失敗: " + e.message); }
   }
 
   if (state.phase === "ready") return React.createElement(MainApp, { user, onLogout });
