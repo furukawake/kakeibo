@@ -104,17 +104,26 @@ function ratioFor(settings, month) {
 // ============================================================
 // 固定費の項目：settings.fixedItems = { 項目ID: { name, order, hidden } }
 //   金額は fixed[月][項目ID] に入る。最初からある4項目は、名前がそのまま項目IDになっている。
+//   assist = 入力補助の種類（same：毎月同じ / plan：予定額 / last：前回を表示するだけ）
 //   項目を削除しても記録は消さず hidden にするだけ。金額が入っている月には表示し、精算にも含める。
 // ============================================================
 const DEFAULT_FIXED_ITEMS = {};
 ["住宅ローン", "電気代", "NURO光", "水道代"].forEach((name, order) => { DEFAULT_FIXED_ITEMS[name] = { name, order, hidden: false }; });
+
+const ASSISTS = [
+  { key: "same", label: "毎月同じ（前回の金額が入る）" },
+  { key: "plan", label: "予定額が入る（ボーナス月など）" },
+  { key: "last", label: "前回の金額を表示するだけ" },
+];
+const DEFAULT_ASSIST = { "住宅ローン": "plan", "NURO光": "same" };
+function assistOf(map, id) { return (map[id] && map[id].assist) || DEFAULT_ASSIST[id] || "last"; }
 
 function fixedItemMap(settings) { return settings.fixedItems || DEFAULT_FIXED_ITEMS; }
 function visibleFixedItems(settings) {
   const map = fixedItemMap(settings);
   return Object.keys(map).filter(id => !map[id].hidden)
     .sort((a, b) => map[a].order - map[b].order || (a < b ? -1 : 1))
-    .map(id => ({ id, name: map[id].name }));
+    .map(id => ({ id, name: map[id].name, assist: assistOf(map, id) }));
 }
 // ある月に表示する項目 ＝ 今の項目 ＋ 削除済みだがその月に金額が入っている項目
 function fixedItemsForMonth(settings, amounts) {
@@ -125,13 +134,49 @@ function fixedItemsForMonth(settings, amounts) {
   return items;
 }
 
+// 予定額：settings.fixedPlans[項目ID][適用開始月] = { normal: 通常月の金額, special: [{ month: 7, amount }, …] }
+function plannedAmount(settings, id, month) {
+  const plans = (settings.fixedPlans || {})[id] || {};
+  const from  = Object.keys(plans).filter(k => isMonth(k) && k <= month).sort().pop();
+  if (!from) return null;
+  const sp = (plans[from].special || []).find(x => x.month === Number(month.slice(5)));
+  return { amount: sp ? sp.amount : plans[from].normal, special: !!sp };
+}
+function planText(p) { // 例：通常月 95,000円 ／ 1月・7月 195,000円
+  const groups = [];
+  (p.special || []).forEach(x => {
+    const g = groups.find(y => y.amount === x.amount);
+    if (g) g.months.push(x.month + "月"); else groups.push({ amount: x.amount, months: [x.month + "月"] });
+  });
+  return ["通常月 " + yen(p.normal), ...groups.map(g => g.months.join("・") + " " + yen(g.amount))].join(" ／ ");
+}
+const yen = n => n.toLocaleString() + "円";
+
+// その月より前で、最後に金額を入れた月
+function lastAmount(fixedData, id, month) {
+  const m = Object.keys(fixedData).filter(k => isMonth(k) && k < month && toNum((fixedData[k] || {})[id]) > 0).sort().pop();
+  return m ? { month: m, amount: toNum(fixedData[m][id]) } : null;
+}
+// ある項目・ある月の入力補助 { amount, auto: 最初から入れるか, filled: 入れたときの説明, ref: 参考表示 }
+function fixedAssist(settings, fixedData, item, month) {
+  const plan = item.assist === "plan" && plannedAmount(settings, item.id, month);
+  if (plan) {
+    const text = plan.special ? "予定額（" + Number(month.slice(5)) + "月分）" : "予定額";
+    return { amount: plan.amount, auto: true, filled: text, ref: text + " " + yen(plan.amount) };
+  }
+  const last = lastAmount(fixedData, item.id, month);
+  if (!last) return null;
+  const when = last.month >= addMonths(month, -11) ? Number(last.month.slice(5)) + "月" : getMonthLabel(last.month);
+  return { amount: last.amount, auto: item.assist === "same", filled: "毎月同じ（" + when + "の金額）", ref: "前回 " + when + " " + yen(last.amount) };
+}
+
 // ============================================================
 // 立替・固定費の入力欄：未保存かどうかの判定と、相手の保存内容の取り込み
 //   mine = いまの入力欄 / base = 読み込んだ時点の保存内容 / theirs = 最新の保存内容
 // ============================================================
 const toNum    = v => parseInt(v) || 0;
 const isFilled = r => !!((r.name || "").trim() || toNum(r.amount) > 0);
-const sameRow  = (a, b) => (a.name || "") === (b.name || "") && String(a.amount) === String(b.amount);
+const sameRow  = (a, b) => (a.name || "") === (b.name || "") && String(a.amount) === String(b.amount) && a.assist === b.assist;
 const sameRows = (a, b) => a.length === b.length && a.every((r, i) => r.id === b[i].id && sameRow(r, b[i]));
 
 function mergeFixed(mine, base, theirs) {
@@ -351,7 +396,13 @@ async function collectBackup() {
   months(husband).forEach(m => (husband[m] || []).forEach(r => rows.push(["立替", m, "", r.name, "", st.husbandName, r.amount, r.id])));
   months(wife).forEach(m => (wife[m] || []).forEach(r => rows.push(["立替", m, "", r.name, "", st.wifeName, r.amount, r.id])));
   months(solar).forEach(m => rows.push(["売電収入", m, "", "", "", "", solar[m], ""]));
-  Object.keys(items).sort((a, b) => items[a].order - items[b].order).forEach(id => rows.push(["固定費の項目", "", "", items[id].name, items[id].hidden ? "削除済み" : "", "", "", id]));
+  Object.keys(items).sort((a, b) => items[a].order - items[b].order).forEach(id => rows.push(["固定費の項目", "", "", items[id].name, ASSISTS.find(a => a.key === assistOf(items, id)).label + (items[id].hidden ? "・削除済み" : ""), "", "", id]));
+  const plans = st.fixedPlans || {}; // 月＝適用開始月
+  Object.keys(plans).forEach(id => months(plans[id]).forEach(from => {
+    const name = items[id] ? items[id].name : id;
+    rows.push(["固定費の予定額", from, "", name, "通常月", "", plans[id][from].normal, id]);
+    (plans[id][from].special || []).forEach(x => rows.push(["固定費の予定額", from, "", name, x.month + "月", "", x.amount, id]));
+  }));
   const hist = st.incomeByMonth || {};
   ["", ...Object.keys(hist).filter(isMonth).sort()].forEach(from => { // 月＝適用開始月（空欄は当初から）
     const inc = from ? hist[from] : incomeFor(st, "0000-00");
@@ -458,6 +509,7 @@ function MainApp({ user, onLogout }) {
   const [syncing,      setSyncing]      = useState(false);
   const [saving,       setSaving]       = useState(false); // 明細の保存中（二重タップ防止）
   const savingRef = useRef(false);
+  const toastTimer = useRef(null);
   const dayRef    = useRef(todayJST());               // 最後に確認した「今日」
   const monthRef  = useRef(getMonthKey(todayJST()));  // 最後に確認した「今月」
   const lastRef   = useRef({});                       // 直近に受け取った各データ（変化の判定用）
@@ -470,6 +522,8 @@ function MainApp({ user, onLogout }) {
   const [confirmTarget,setConfirmTarget]= useState(null);
   // 売電収入
   const [solarData,    setSolarData]    = useState({});  // { "2025-07": 12000, ... }
+  const [planEdit,     setPlanEdit]     = useState(null); // 登録・編集中の予定額 { id, name, oldFrom, from, normal, special }
+  const [planDelete,   setPlanDelete]   = useState(null); // 削除の確認 { id, name, from }
   const [itemRows,     setItemRows]     = useState([]);   // 設定画面の「固定費の項目」の入力欄
   const formRef = useRef(null);                          // 表示中の入力欄 { key: どの画面・月・人か, saved: 読み込んだ時点の保存内容 }
   const [leaveDialog,  setLeaveDialog]  = useState(null); // 未保存の警告 { action: 移動の処理 }
@@ -480,6 +534,7 @@ function MainApp({ user, onLogout }) {
   const currentMonth = getMonthKey(todayJST());
   const visibleItems = visibleFixedItems(settings); // 今の固定費の項目
   const itemsKey     = JSON.stringify(visibleItems);
+  const plansKey     = JSON.stringify(settings.fixedPlans || {});
   // ヘッダーの割合：月を選ぶ画面ではその月、それ以外では今月のもの
   const hRatio = ratioFor(settings, view === "add" || view === "settings" ? currentMonth : selMonth);
   const wRatio = 1 - hRatio;
@@ -566,8 +621,8 @@ function MainApp({ user, onLogout }) {
     formRef.current = { key, saved };
   }
   useEffect(() => {
-    if (view === "fixed") loadForm(formKey, savedFixed, setFixedInputs, mergeFixed);
-  }, [view, selMonth, fixedData, solarData, itemsKey]);
+    if (view === "fixed") loadForm(formKey, startFixed, setFixedInputs, mergeFixed);
+  }, [view, selMonth, fixedData, solarData, itemsKey, plansKey, currentMonth]);
   useEffect(() => {
     if (view === "settings") loadForm(formKey, visibleItems, setItemRows, mergeRows);
   }, [view, itemsKey]);
@@ -586,7 +641,11 @@ function MainApp({ user, onLogout }) {
     if (view === "add") { setPayer(null); setCategory(null); setAmount(""); setNote(""); setDate(todayJST()); }
   }, [view]);
 
-  function showToast(msg) { setToast(msg); setTimeout(() => setToast(null), 2200); }
+  function showToast(msg) {
+    clearTimeout(toastTimer.current);
+    setToast(msg);
+    toastTimer.current = setTimeout(() => setToast(null), 2200);
+  }
 
   const allMonths = [...new Set([
     ...monthsBetween(FIRST_MONTH, currentMonth),
@@ -613,13 +672,24 @@ function MainApp({ user, onLogout }) {
   const monthItems   = fixedItemsForMonth(settings, fixedAmounts);
   const savedFixed   = { solar: solarAmount ? String(solarAmount) : "" };
   monthItems.forEach(it => { savedFixed[it.id] = String(fixedAmounts[it.id] || ""); });
+  // 入力補助：今月・来月で、まだ保存していない項目には最初から金額を入れる（保存するまで精算には入らない）
+  const assists    = {}, autoIds = [];
+  const startFixed = { ...savedFixed };
+  const autoMonth  = selMonth === currentMonth || selMonth === addMonths(currentMonth, 1);
+  monthItems.filter(it => !it.removed).forEach(it => {
+    const a = fixedAssist(settings, fixedData, it, selMonth);
+    if (!a) return;
+    assists[it.id] = a;
+    if (a.auto && autoMonth && !(it.id in fixedAmounts)) { startFixed[it.id] = String(a.amount); autoIds.push(it.id); }
+  });
+  const isAutoFilled = id => autoIds.includes(id) && toNum(fixedInputs[id]) === assists[id].amount;
   const savedRows  = tatekaeWho === "wife" ? wifeOnlyItems : husbandOnlyItems;
   const filledRows = rows.filter(isFilled);
   const formLoaded = !!formRef.current && formRef.current.key === formKey;
   const isSavedItem = id => visibleItems.some(it => it.id === id);
   const filledItems = itemRows.filter(r => isSavedItem(r.id) || r.name.trim()); // 名前が空の新しい行は無視
   const dirty = formLoaded && (
-    view === "fixed"     ? Object.keys(savedFixed).some(k => toNum(fixedInputs[k]) !== toNum(savedFixed[k]))
+    view === "fixed"     ? Object.keys(startFixed).some(k => toNum(fixedInputs[k]) !== toNum(startFixed[k]))
     : view === "tatekae" ? !sameRows(filledRows, savedRows)
     : !sameRows(filledItems, visibleItems));
 
@@ -731,7 +801,7 @@ function MainApp({ user, onLogout }) {
 
   // 固定費の項目を保存する
   async function handleSaveItems() {
-    const list = filledItems.map(r => ({ id: r.id, name: r.name.trim() }));
+    const list = filledItems.map(r => ({ id: r.id, name: r.name.trim(), assist: r.assist }));
     if (list.some(r => !r.name)) { showToast("名前が空の項目があります"); return false; }
     const twice = list.find((r, i) => list.findIndex(x => x.name === r.name) !== i);
     if (twice) { showToast("「" + twice.name + "」が2つあります"); return false; }
@@ -740,8 +810,8 @@ function MainApp({ user, onLogout }) {
       // 以前削除した項目と同じ名前で追加したときは、その項目を元に戻す（過去の記録とつながる）
       const old = isSavedItem(r.id) ? null : Object.keys(all).find(id => all[id].hidden && all[id].name === r.name);
       const id  = old || r.id;
-      next[id] = { name: r.name, order, hidden: false };
-      return { id, name: r.name };
+      next[id] = { name: r.name, order, hidden: false, assist: r.assist };
+      return { id, name: r.name, assist: r.assist };
     });
     Object.keys(all).forEach(id => { if (!next[id]) next[id] = { ...all[id], hidden: true }; });
     if (!await fsSet(DOC.settings, { fixedItems: next })) return false;
@@ -749,10 +819,42 @@ function MainApp({ user, onLogout }) {
     showToast("保存しました");
     return true;
   }
-  function addItem()          { setItemRows(p => [...p, { id: "f_" + Date.now() + "_" + p.length, name: "" }]); }
+  function addItem()          { setItemRows(p => [...p, { id: "f_" + Date.now() + "_" + p.length, name: "", assist: "last" }]); }
   function removeItem(id)     { setItemRows(p => p.filter(r => r.id !== id)); }
-  function renameItem(id, v)  { setItemRows(p => p.map(r => r.id === id ? { ...r, name: v } : r)); }
+  function changeItem(id, f, v) { setItemRows(p => p.map(r => r.id === id ? { ...r, [f]: v } : r)); }
   function moveItem(i, step)  { setItemRows(p => { const q = p.slice(); [q[i], q[i + step]] = [q[i + step], q[i]]; return q; }); }
+
+  // 予定額
+  const planItems   = visibleItems.filter(it => it.assist === "plan");
+  const plansOf     = id => (settings.fixedPlans || {})[id] || {};
+  const planOptions = monthsBetween(currentMonth.slice(0, 4) + "-01", addMonths(currentMonth.slice(0, 4) + "-01", 71)); // 今年1月〜5年後の12月
+  function openPlan(it, from) {
+    const p = from && plansOf(it.id)[from];
+    setPlanEdit({
+      id: it.id, name: it.name, oldFrom: from || null,
+      from: from || (Object.keys(plansOf(it.id)).length === 0 ? currentMonth : ""), // 最初の1件は今月から
+      normal: p ? String(p.normal) : "",
+      special: p ? (p.special || []).map((x, i) => ({ key: i, month: String(x.month), amount: String(x.amount) })) : [],
+    });
+  }
+  function changeSpecial(key, f, v) { setPlanEdit(p => ({ ...p, special: p.special.map(r => r.key === key ? { ...r, [f]: v } : r) })); }
+  async function handleSavePlan() {
+    const { id, oldFrom, from, normal, special } = planEdit;
+    if (!isMonth(from)) { showToast("適用開始月を選んでください"); return; }
+    if (from !== oldFrom && plansOf(id)[from]) { showToast(getMonthLabel(from) + "からの予定額は登録済みです"); return; }
+    if (toNum(normal) <= 0) { showToast("通常月の金額を入力してください"); return; }
+    const list = special.filter(r => r.month || toNum(r.amount) > 0).map(r => ({ month: Number(r.month), amount: toNum(r.amount) }));
+    if (list.some(r => !r.month || r.amount <= 0)) { showToast("月と金額の両方を入力してください"); return; }
+    const twice = list.find((r, i) => list.findIndex(x => x.month === r.month) !== i);
+    if (twice) { showToast(twice.month + "月が2つあります"); return; }
+    const patch = { [from]: { normal: toNum(normal), special: list.sort((a, b) => a.month - b.month) } };
+    if (oldFrom && oldFrom !== from) patch[oldFrom] = FieldValue.delete();
+    if (await fsSet(DOC.settings, { fixedPlans: { [id]: patch } })) { setPlanEdit(null); showToast("保存しました"); }
+  }
+  async function handleDeletePlan() {
+    const { id, from } = planDelete; setPlanDelete(null);
+    if (await fsSet(DOC.settings, { fixedPlans: { [id]: { [from]: FieldValue.delete() } } })) showToast("削除しました");
+  }
 
   async function handleSaveNames() {
     const h = (editSets.husbandName || "").trim(), w = (editSets.wifeName || "").trim();
@@ -829,6 +931,21 @@ function MainApp({ user, onLogout }) {
   function unsavedNote() {
     return dirty && React.createElement('div', { style: { fontSize: 12, color: "#ffd250", textAlign: "center", margin: "2px 0 8px" } }, "● 保存していない変更があります");
   }
+  // 固定費の各欄の下に出す入力補助
+  function assistLine(it) {
+    const a = assists[it.id], now = toNum(fixedInputs[it.id]);
+    const line = { fontSize: 12, marginTop: 5, color: "#888" };
+    const hint = it.assist === "plan" && !it.removed && !plannedAmount(settings, it.id, selMonth)
+      && React.createElement('div', { style: line }, "予定額が未登録です（⚙ 設定の「固定費の予定額」で登録）");
+    if (!a) return hint || null;
+    if (isAutoFilled(it.id)) return React.createElement('div', { style: { ...line, color: "#7ec8e3" } }, a.filled);
+    return React.createElement(React.Fragment, null,
+      now === 0
+        ? React.createElement('button', { onClick: () => setFixedInputs(p => ({ ...p, [it.id]: String(a.amount) })), style: { marginTop: 6, padding: "6px 12px", borderRadius: 16, border: "1px solid rgba(126,200,227,0.4)", background: "transparent", color: "#7ec8e3", fontSize: 12, cursor: "pointer", fontFamily: FONT } }, a.ref + " を入れる")
+        : now !== a.amount && React.createElement('div', { style: line }, a.ref),
+      hint
+    );
+  }
   // 明細の入力欄（「入力」画面と、一覧からの「編集」で共通）
   function entryFields(v, set) {
     const cats = v.category && !CATEGORIES.includes(v.category) ? [...CATEGORIES, v.category] : CATEGORIES;
@@ -904,6 +1021,44 @@ function MainApp({ user, onLogout }) {
       onExtra: () => { const { action } = leaveDialog; setLeaveDialog(null); action(); },
       onCancel: () => setLeaveDialog(null),
     }),
+    planDelete && React.createElement(ConfirmDialog, {
+      message: planDelete.name + "の「" + getMonthLabel(planDelete.from) + "から」の予定額を削除しますか？\n保存済みの固定費は変わりません。",
+      onConfirm: handleDeletePlan, onCancel: () => setPlanDelete(null),
+    }),
+    // 予定額の登録・編集
+    planEdit && React.createElement('div', { style: { position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 9000, padding: 16 } },
+      React.createElement('div', { role: "dialog", style: { background: "#1e2a45", borderRadius: 16, padding: "20px 18px", border: "1px solid rgba(255,255,255,0.12)", width: "100%", maxWidth: 420, maxHeight: "90vh", overflowY: "auto", display: "flex", flexDirection: "column", gap: 14 } },
+        React.createElement('div', { style: { fontSize: 15, color: "#fff", fontWeight: 700, textAlign: "center" } }, planEdit.name + "の予定額"),
+        React.createElement('div', null,
+          React.createElement('span', { style: lbl }, "いつから"),
+          React.createElement('select', { "aria-label": "予定額の適用開始月", value: planEdit.from, onChange: e => setPlanEdit(p => ({ ...p, from: e.target.value })), style: IS },
+            React.createElement('option', { value: "" }, "選んでください"),
+            [...new Set([...(planEdit.oldFrom ? [planEdit.oldFrom] : []), ...planOptions])].sort().map(m => React.createElement('option', { key: m, value: m }, getMonthLabel(m) + "から"))
+          )
+        ),
+        React.createElement('div', null,
+          React.createElement('span', { style: lbl }, "通常月の金額（円）"),
+          React.createElement('input', { type: "number", "aria-label": "通常月の金額", placeholder: "例: 80000", value: planEdit.normal, onChange: e => setPlanEdit(p => ({ ...p, normal: e.target.value })), style: IS })
+        ),
+        React.createElement('div', null,
+          React.createElement('span', { style: lbl }, "金額が違う月（ボーナス月など）"),
+          planEdit.special.map(r => React.createElement('div', { key: r.key, style: { display: "flex", gap: 8, marginBottom: 8, alignItems: "center" } },
+            React.createElement('select', { "aria-label": "違う月", value: r.month, onChange: e => changeSpecial(r.key, "month", e.target.value), style: { ...IS, width: 92, flexShrink: 0 } },
+              React.createElement('option', { value: "" }, "月"),
+              Array.from({ length: 12 }, (_, i) => String(i + 1)).map(m => React.createElement('option', { key: m, value: m }, m + "月"))
+            ),
+            React.createElement('input', { type: "number", "aria-label": "違う月の金額", placeholder: "その月の合計額", value: r.amount, onChange: e => changeSpecial(r.key, "amount", e.target.value), style: { ...IS, flex: 1, minWidth: 0 } }),
+            React.createElement('button', { "aria-label": "違う月を消す", onClick: () => setPlanEdit(p => ({ ...p, special: p.special.filter(x => x.key !== r.key) })), style: { background: "rgba(255,100,100,0.2)", border: "none", color: "#ff9999", borderRadius: 8, padding: "8px 10px", cursor: "pointer", fontSize: 14, flexShrink: 0 } }, "✕")
+          )),
+          React.createElement('button', { onClick: () => setPlanEdit(p => ({ ...p, special: [...p.special, { key: Date.now(), month: "", amount: "" }] })), style: { ...primaryBtn, width: "100%", background: "rgba(255,255,255,0.07)", color: "#7ec8e3", border: "1px solid rgba(126,200,227,0.33)" } }, "＋ 月を追加"),
+          React.createElement('div', { style: { fontSize: 11, color: "#888", lineHeight: 1.6, marginTop: 8 } }, "加算分だけではなく、その月に払う合計額を入れてください。毎年その月に使います。")
+        ),
+        React.createElement('div', { style: { display: "flex", gap: 10, marginTop: 2 } },
+          React.createElement('button', { onClick: () => setPlanEdit(null), style: { flex: 1, padding: "12px", borderRadius: 10, border: "1px solid rgba(255,255,255,0.15)", background: "rgba(255,255,255,0.07)", color: "#aaa", fontSize: 14, cursor: "pointer", fontFamily: FONT } }, "キャンセル"),
+          React.createElement('button', { onClick: handleSavePlan, style: { ...primaryBtn, flex: 1, padding: "12px", fontSize: 14 } }, "登録する")
+        )
+      )
+    ),
     // 明細の編集
     editEntry && React.createElement('div', { style: { position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 9000, padding: 16 } },
       React.createElement('div', { role: "dialog", style: { background: "#1e2a45", borderRadius: 16, padding: "20px 18px", border: "1px solid rgba(255,255,255,0.12)", width: "100%", maxWidth: 420, maxHeight: "90vh", overflowY: "auto", display: "flex", flexDirection: "column", gap: 14 } },
@@ -986,7 +1141,8 @@ function MainApp({ user, onLogout }) {
           monthItems.length === 0 && React.createElement('div', { style: { color: "#666", fontSize: 13, textAlign: "center", padding: "12px 0" } }, "項目がありません（⚙ 設定で追加できます）"),
           monthItems.map(it => React.createElement('div', { key: it.id, style: { marginBottom: 10 } },
             React.createElement('span', { style: { ...lbl, marginBottom: 4 } }, it.name + (it.removed ? "（削除済みの項目）" : "")),
-            React.createElement('input', { type: "number", placeholder: "金額（円）", value: fixedInputs[it.id] || "", onChange: e => setFixedInputs(p => ({ ...p, [it.id]: e.target.value })), style: IS })
+            React.createElement('input', { type: "number", placeholder: "金額（円）", value: fixedInputs[it.id] || "", onChange: e => setFixedInputs(p => ({ ...p, [it.id]: e.target.value })), style: isAutoFilled(it.id) ? { ...IS, borderColor: "rgba(126,200,227,0.55)" } : IS }),
+            assistLine(it)
           ))
         ),
         // ☀️ 売電収入（おまけ）
@@ -1007,6 +1163,7 @@ function MainApp({ user, onLogout }) {
         ),
         // 固定費・売電収入をまとめて保存
         React.createElement('div', null,
+          !dirty && monthItems.some(it => isAutoFilled(it.id)) && React.createElement('div', { style: { fontSize: 12, color: "#7ec8e3", textAlign: "center", lineHeight: 1.7, margin: "2px 0 8px" } }, "青い枠の金額は自動で入れたものです。「保存する」を押すと確定します。"),
           unsavedNote(),
           React.createElement('button', { onClick: handleSaveFixed, style: { ...primaryBtn, width: "100%", padding: "13px" } }, "保存する")
         )
@@ -1038,6 +1195,7 @@ function MainApp({ user, onLogout }) {
       // 💴 精算
       show("summary") && React.createElement('div', { style: { display: "flex", flexDirection: "column", gap: 14 } },
         monthBar(),
+        selMonth <= currentMonth && !fixedData[selMonth] && visibleItems.length > 0 && React.createElement('button', { onClick: () => setView("fixed"), style: { ...card, borderColor: "rgba(255,210,80,0.4)", background: "rgba(255,210,80,0.07)", color: "#ffd250", fontSize: 13, lineHeight: 1.6, textAlign: "left", cursor: "pointer", fontFamily: FONT } }, "⚠ この月の固定費はまだ保存されていません。ここを押すと入力画面を開きます ›"),
         React.createElement('div', { style: { display: "flex", flexDirection: "column", gap: 10 } },
           React.createElement(SCard, { label: "固定費合計（夫払い）", val: S.fixedTotal, color: "#b8a9ff" }),
           React.createElement('div', { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 } },
@@ -1158,7 +1316,7 @@ function MainApp({ user, onLogout }) {
           React.createElement('div', { style: { fontSize: 12, fontWeight: 700, color: "#ccc", margin: "18px 0 10px" } }, "年収を更新する"),
           React.createElement('div', { style: { marginBottom: 10 } },
             React.createElement('span', { style: lbl }, "適用開始月"),
-            React.createElement('select', { value: editIncome.from, onChange: e => setEditIncome(p => ({ ...p, from: e.target.value })), style: IS },
+            React.createElement('select', { "aria-label": "年収の適用開始月", value: editIncome.from, onChange: e => setEditIncome(p => ({ ...p, from: e.target.value })), style: IS },
               React.createElement('option', { value: "" }, "選んでください"),
               incomeOptions.map(m => React.createElement('option', { key: m, value: m }, getMonthLabel(m) + "から"))
             )
@@ -1178,17 +1336,44 @@ function MainApp({ user, onLogout }) {
           React.createElement('div', { style: { fontSize: 13, fontWeight: 700, color: "#7ec8e3", marginBottom: 12 } }, "固定費の項目"),
           itemRows.map((r, i) => {
             const mini = (text, label, on, onClick, color) => React.createElement('button', { onClick, disabled: !on, "aria-label": label, style: { flexShrink: 0, minWidth: 36, padding: "10px 8px", borderRadius: 8, border: "none", background: color === "red" ? "rgba(255,100,100,0.15)" : "rgba(255,255,255,0.08)", color: color === "red" ? "#ff9999" : "#ccc", fontSize: color === "red" ? 12 : 14, cursor: on ? "pointer" : "default", opacity: on ? 1 : 0.3, fontFamily: FONT } }, text);
-            return React.createElement('div', { key: r.id, style: { display: "flex", gap: 6, marginBottom: 8, alignItems: "center" } },
-              React.createElement('input', { type: "text", placeholder: "例: ガス代", "aria-label": "項目名", value: r.name, onChange: e => renameItem(r.id, e.target.value), style: { ...IS, flex: 1, minWidth: 0 } }),
-              mini("↑", "上へ", i > 0, () => moveItem(i, -1)),
-              mini("↓", "下へ", i < itemRows.length - 1, () => moveItem(i, 1)),
-              mini("削除", "項目を削除", true, () => removeItem(r.id), "red")
+            return React.createElement('div', { key: r.id, style: { marginBottom: 14, paddingBottom: 14, borderBottom: "1px solid rgba(255,255,255,0.08)" } },
+              React.createElement('div', { style: { display: "flex", gap: 6, alignItems: "center" } },
+                React.createElement('input', { type: "text", placeholder: "例: ガス代", "aria-label": "項目名", value: r.name, onChange: e => changeItem(r.id, "name", e.target.value), style: { ...IS, flex: 1, minWidth: 0 } }),
+                mini("↑", "上へ", i > 0, () => moveItem(i, -1)),
+                mini("↓", "下へ", i < itemRows.length - 1, () => moveItem(i, 1)),
+                mini("削除", "項目を削除", true, () => removeItem(r.id), "red")
+              ),
+              React.createElement('select', { "aria-label": "入力補助", value: r.assist, onChange: e => changeItem(r.id, "assist", e.target.value), style: { ...IS, marginTop: 6, padding: "8px 14px", fontSize: 12, color: "#bbb" } },
+                ASSISTS.map(a => React.createElement('option', { key: a.key, value: a.key }, a.label))
+              )
             );
           }),
           React.createElement('button', { onClick: addItem, style: { ...primaryBtn, width: "100%", marginBottom: 10, background: "rgba(255,255,255,0.07)", color: "#7ec8e3", border: "1px solid rgba(126,200,227,0.33)" } }, "＋ 項目を追加"),
           React.createElement('div', { style: { fontSize: 11, color: "#888", lineHeight: 1.7, marginBottom: 10 } }, "削除しても、金額を入れた月の記録と精算額は変わりません。名前を変えると、過去の月にも新しい名前で表示されます。"),
           unsavedNote(),
           React.createElement('button', { onClick: handleSaveItems, style: { ...primaryBtn, width: "100%" } }, "項目を保存する")
+        ),
+        // 固定費の予定額（「予定額が入る」にした項目だけ）
+        planItems.length > 0 && React.createElement('div', { style: card },
+          React.createElement('div', { style: { fontSize: 13, fontWeight: 700, color: "#7ec8e3", marginBottom: 12 } }, "固定費の予定額"),
+          planItems.map(it => {
+            const plans = plansOf(it.id), froms = Object.keys(plans).filter(isMonth).sort();
+            const small = { border: "none", borderRadius: 8, padding: "7px 10px", cursor: "pointer", fontSize: 12, flexShrink: 0, fontFamily: FONT };
+            return React.createElement('div', { key: it.id, style: { marginBottom: 16 } },
+              React.createElement('div', { style: { fontSize: 13, color: "#ccc", fontWeight: 700, marginBottom: 4 } }, it.name),
+              froms.length === 0 && React.createElement('div', { style: { fontSize: 12, color: "#888", padding: "6px 0 10px" } }, "まだ登録されていません"),
+              froms.map(from => React.createElement('div', { key: from, style: { display: "flex", alignItems: "center", gap: 6, padding: "9px 0", borderBottom: "1px solid rgba(255,255,255,0.08)" } },
+                React.createElement('div', { style: { flex: 1, minWidth: 0 } },
+                  React.createElement('div', { style: { fontSize: 13, color: "#fff", fontWeight: 700 } }, getMonthLabel(from) + "から"),
+                  React.createElement('div', { style: { fontSize: 12, color: "#aaa", marginTop: 3, lineHeight: 1.6 } }, planText(plans[from]))
+                ),
+                React.createElement('button', { "aria-label": "予定額を編集", onClick: () => openPlan(it, from), style: { ...small, background: "rgba(126,200,227,0.15)", color: "#7ec8e3" } }, "編集"),
+                React.createElement('button', { "aria-label": "予定額を削除", onClick: () => setPlanDelete({ id: it.id, name: it.name, from }), style: { ...small, background: "rgba(255,100,100,0.15)", color: "#ff9999" } }, "削除")
+              )),
+              React.createElement('button', { onClick: () => openPlan(it, null), style: { ...primaryBtn, width: "100%", marginTop: 10, background: "rgba(255,255,255,0.07)", color: "#7ec8e3", border: "1px solid rgba(126,200,227,0.33)" } }, froms.length === 0 ? "＋ 金額を登録" : "＋ 新しい金額を登録")
+            );
+          }),
+          React.createElement('div', { style: { fontSize: 11, color: "#888", lineHeight: 1.7 } }, "金額が変わるときは、古い行を残したまま新しい行を足してください。保存済みの固定費は変わりません。")
         ),
         // 全期間のバックアップ
         React.createElement('div', { style: card },
