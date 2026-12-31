@@ -938,6 +938,7 @@ function MainApp({ user, onLogout }) {
     const hint = it.assist === "plan" && !it.removed && !plannedAmount(settings, it.id, selMonth)
       && React.createElement('div', { style: line }, "予定額が未登録です（⚙ 設定の「固定費の予定額」で登録）");
     if (!a) return hint || null;
+    if (it.assist === "last") return React.createElement('div', { style: line }, a.ref); // 毎回変わる項目は表示だけ
     if (isAutoFilled(it.id)) return React.createElement('div', { style: { ...line, color: "#7ec8e3" } }, a.filled);
     return React.createElement(React.Fragment, null,
       now === 0
